@@ -48,6 +48,21 @@
     background: #14161a; color: #e6e6e6; border: 1px solid #3a4150;
     border-radius: 6px; padding: 8px 10px; cursor: pointer; font-size: 13px;
   }
+  .sweepctl { display: flex; align-items: center; gap: 10px; }
+  #playBtn { min-width: 86px; }
+  .seg { display: flex; border: 1px solid #3a4150; border-radius: 6px; overflow: hidden; }
+  .seg button {
+    background: #14161a; color: #aab3c0; border: none; padding: 7px 8px;
+    font-size: 12px; cursor: pointer;
+  }
+  .seg button + button { border-left: 1px solid #3a4150; }
+  .seg button:hover { color: #e6e6e6; }
+  .seg button.on { background: #2f6fed; color: #fff; }
+  #scrub { width: 180px; accent-color: #2f6fed; }
+  #scrubLabel {
+    font-size: 13px; color: #aab3c0; min-width: 44px;
+    font-variant-numeric: tabular-nums;
+  }
   #presetMenu {
     position: absolute; top: calc(100% + 4px); left: 0; z-index: 20;
     background: #1d2026; border: 1px solid #3a4150; border-radius: 8px;
@@ -140,7 +155,12 @@
     <button id="presetBtn">presets ▾</button>
     <div id="presetMenu" hidden></div>
   </div>
-  <button id="playBtn" title="sweep arg z from 0 to 2π, laying the z-plane down onto the w-plane">▶ sweep</button>
+  <div class="sweepctl">
+    <button id="playBtn" title="sweep arg z from 0 to 2π, laying the z-plane down onto the w-plane">▶ sweep</button>
+    <div id="speedSeg" class="seg"></div>
+    <input type="range" id="scrub" min="0" max="1" step="0.001" value="1" title="sweep angle — drag to scrub">
+    <span id="scrubLabel"></span>
+  </div>
 </header>
 <main>
   <div id="palette">
@@ -151,7 +171,7 @@
   </div>
   <div class="pane">
     <canvas id="left" width="520" height="520"></canvas>
-    <div class="title" id="hintLeft"><span>z-plane — drag palette items on; drag to move (snaps to axes, ⌥ to free), corners &amp; line ends resize, F toggles fill, R rotates semicircles, ⌫ deletes</span><button class="hclose" title="dismiss">✕</button></div>
+    <div class="title" id="hintLeft"><span>z-plane — drag palette items on; drag to move (snaps to axes, ⌥ to free), corners &amp; line ends resize (⌘/Ctrl: about the centre; line ends snap to vertical/horizontal), F toggles fill, R rotates semicircles, ⌫ deletes</span><button class="hclose" title="dismiss">✕</button></div>
   </div>
   <div class="pane">
     <canvas id="right" width="520" height="520"></canvas>
@@ -162,6 +182,6 @@
 <footer>
   Supports + − * / ^, parentheses, i, pi, e, and sin cos tan sinh cosh tanh exp log sqrt conj abs arg re im. Implicit multiplication works (2iz, z sin(z)).
 </footer>
-<script src="static/main.js?v=full-width"></script>
+<script src="static/main.js?v=center-resize"></script>
 </body>
 </html>

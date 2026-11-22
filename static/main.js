@@ -845,6 +845,10 @@ function fmt(x) {
 }
 
 const SNAP_PX = 8;     // axis snapping distance, px (hold ⌥ to disable)
+// a dragged line end snaps its angle to vertical/horizontal within ANGLE_SNAP_AXIS,
+// and to the 45° diagonals within the tighter ANGLE_SNAP_DIAG (hold ⌥ to disable)
+const ANGLE_SNAP_AXIS = 8 * Math.PI / 180;
+const ANGLE_SNAP_DIAG = 5 * Math.PI / 180;
 const HANDLE = 5;      // half-size of corner handle, px
 const HANDLE_HIT = 9;  // hit-test radius, px
 
@@ -1075,13 +1079,15 @@ leftCv.addEventListener("pointerdown", (ev) => {
   const [wx, wy] = pixToWorld(state.leftView, leftCv, ev.offsetX, ev.offsetY);
   const corner = hitCorner(state.selected, ev.offsetX, ev.offsetY);
   if (corner >= 0 && state.selected.item.shape === "line") {
-    drag = { mode: "endpoint", layer: state.selected, end: corner };
+    // r0: the line as it was when the drag began; every move is computed from it
+    drag = { mode: "endpoint", layer: state.selected, end: corner, r0: { ...state.selected.rect } };
   } else if (corner >= 0) {
     const r = state.selected.rect;
     // anchor = opposite corner stays fixed
     const anchorX = corner & 1 ? r.x : r.x + r.w;
     const anchorY = corner & 2 ? r.y : r.y + r.h;
     drag = { mode: "resize", layer: state.selected, anchorX, anchorY, aspect: r.h / r.w,
+             cx: r.x + r.w / 2, cy: r.y + r.h / 2,
              lockAspect: state.selected.item.shape === "circle" || state.selected.item.shape === "semicircle" };
   } else {
     const layer = layerAt(wx, wy);
@@ -1109,16 +1115,34 @@ leftCv.addEventListener("pointermove", (ev) => {
   }
   if (drag.mode === "endpoint") {
     let [wx, wy] = pixToWorld(state.leftView, leftCv, ev.offsetX, ev.offsetY);
-    wx = snapCoord(wx, !ev.altKey) ?? wx;
-    wy = snapCoord(wy, !ev.altKey) ?? wy;
-    const r = drag.layer.rect;
-    if (drag.end === 0) {
-      // move the start, keep the end fixed
-      const ex = r.x + r.w, ey = r.y + r.h;
-      r.x = wx; r.y = wy; r.w = ex - wx; r.h = ey - wy;
+    const r = drag.layer.rect, r0 = drag.r0;
+    // ⌘/Ctrl: grow about the midpoint (the other end mirrors this one); otherwise the
+    // other end stays put
+    const centered = ev.metaKey || ev.ctrlKey;
+    const ox = drag.end === 0 ? r0.x + r0.w : r0.x, oy = drag.end === 0 ? r0.y + r0.h : r0.y;
+    const fx = centered ? r0.x + r0.w / 2 : ox, fy = centered ? r0.y + r0.h / 2 : oy;
+    const snapOn = !ev.altKey;
+    const ang = Math.atan2(wy - fy, wx - fx);
+    const k = Math.round(ang / (Math.PI / 4));
+    const snapAng = k * (Math.PI / 4);
+    const angTol = k % 2 === 0 ? ANGLE_SNAP_AXIS : ANGLE_SNAP_DIAG;
+    if (snapOn && Math.abs(ang - snapAng) <= angTol) {
+      // lock to the 45° direction (projecting the cursor onto it), then slide along it
+      // to land on an axis if one is close
+      const dx = Math.cos(snapAng), dy = Math.sin(snapAng);
+      let t = (wx - fx) * dx + (wy - fy) * dy;
+      const tol = SNAP_PX * (2 * state.leftView.half) / CH;
+      if (Math.abs(dy) > 1e-9 && Math.abs(fy + t * dy) <= tol) t = -fy / dy;
+      else if (Math.abs(dx) > 1e-9 && Math.abs(fx + t * dx) <= tol) t = -fx / dx;
+      wx = fx + t * dx; wy = fy + t * dy;
     } else {
-      r.w = wx - r.x; r.h = wy - r.y;
+      wx = snapCoord(wx, snapOn) ?? wx;
+      wy = snapCoord(wy, snapOn) ?? wy;
     }
+    // the other end: where it was, or mirrored through the midpoint
+    const gx = centered ? 2 * fx - wx : ox, gy = centered ? 2 * fy - wy : oy;
+    if (drag.end === 0) { r.x = wx; r.y = wy; r.w = gx - wx; r.h = gy - wy; }
+    else { r.x = gx; r.y = gy; r.w = wx - gx; r.h = wy - gy; }
     renderAll();
     return;
   }
@@ -1130,16 +1154,26 @@ leftCv.addEventListener("pointermove", (ev) => {
     const sx = snapCoord(wx, !ev.altKey), sy = snapCoord(wy, !ev.altKey);
     if (sx !== null) wx = sx;
     if (sy !== null) wy = sy;
+    // ⌘/Ctrl: grow about the centre (the opposite corner mirrors this one); otherwise
+    // the opposite corner stays put
+    const centered = ev.metaKey || ev.ctrlKey;
+    const ax = centered ? drag.cx : drag.anchorX, ay = centered ? drag.cy : drag.anchorY;
+    const span = centered ? 2 : 1;
     if (ev.shiftKey || drag.lockAspect) {
       // keep the aspect ratio the rect had when the drag started
-      r.w = Math.max(min, Math.max(Math.abs(wx - drag.anchorX), Math.abs(wy - drag.anchorY) / drag.aspect));
+      r.w = Math.max(min, span * Math.max(Math.abs(wx - ax), Math.abs(wy - ay) / drag.aspect));
       r.h = r.w * drag.aspect;
     } else {
-      r.w = Math.max(min, Math.abs(wx - drag.anchorX));
-      r.h = Math.max(min, Math.abs(wy - drag.anchorY));
+      r.w = Math.max(min, span * Math.abs(wx - ax));
+      r.h = Math.max(min, span * Math.abs(wy - ay));
     }
-    r.x = wx < drag.anchorX ? drag.anchorX - r.w : drag.anchorX;
-    r.y = wy < drag.anchorY ? drag.anchorY - r.h : drag.anchorY;
+    if (centered) {
+      r.x = ax - r.w / 2;
+      r.y = ay - r.h / 2;
+    } else {
+      r.x = wx < ax ? ax - r.w : ax;
+      r.y = wy < ay ? ay - r.h : ay;
+    }
     renderAll();
     return;
   }
@@ -1161,6 +1195,8 @@ leftCv.addEventListener("pointermove", (ev) => {
   renderAll();
 });
 const endDrag = () => { drag = null; leftCv.style.cursor = "default"; };
+// a Ctrl-click on macOS opens the context menu, which would cut a Ctrl-resize short
+leftCv.addEventListener("contextmenu", (ev) => { if (ev.ctrlKey) ev.preventDefault(); });
 leftCv.addEventListener("pointerup", endDrag);
 leftCv.addEventListener("pointercancel", endDrag);
 
@@ -1382,31 +1418,66 @@ document.getElementById("file").addEventListener("change", (ev) => {
   ev.target.value = "";
 });
 
-/* sweep animation: lay the z-plane down onto the w-plane by arg z, 0 -> 2π */
-const SWEEP_MS = 4000;
+/* sweep animation: lay the z-plane down onto the w-plane by arg z, 0 -> 2π.
+   state.sweep is the current angle while sweeping or paused, null when fully laid down. */
+const SWEEP_MS = 4000; // one full turn at 1×
+const TAU = 2 * Math.PI;
 const playBtn = document.getElementById("playBtn");
-let sweepRaf = 0;
-function stopSweep() {
-  cancelAnimationFrame(sweepRaf);
-  state.sweep = null;
-  playBtn.textContent = "▶ sweep";
+const scrub = document.getElementById("scrub");
+const scrubLabel = document.getElementById("scrubLabel");
+const speedSeg = document.getElementById("speedSeg");
+let sweepRaf = 0, sweepPlaying = false, sweepSpeed = 1;
+
+function syncSweepUI() {
+  const a = state.sweep ?? TAU;
+  scrub.value = String(a / TAU);
+  scrubLabel.textContent = (+(a / Math.PI).toFixed(2)) + "π";
+  playBtn.textContent = sweepPlaying ? "❚❚ pause" : "▶ sweep";
+}
+function setSweep(a) {
+  state.sweep = a >= TAU ? null : Math.max(0, a);
+  syncSweepUI();
   renderAll();
 }
-playBtn.addEventListener("click", () => {
-  if (state.sweep !== null) { stopSweep(); return; }
-  playBtn.textContent = "■ stop";
-  const t0 = performance.now();
+function pauseSweep() {
+  sweepPlaying = false;
+  cancelAnimationFrame(sweepRaf);
+  syncSweepUI();
+}
+function playSweep() {
+  if (state.sweep === null) setSweep(0); // finished: start over
+  sweepPlaying = true;
+  syncSweepUI();
+  let last = performance.now();
   const step = (now) => {
-    const t = (now - t0) / SWEEP_MS;
-    if (t >= 1) { stopSweep(); return; }
-    state.sweep = 2 * Math.PI * t;
-    renderAll();
+    const a = state.sweep + (now - last) / SWEEP_MS * TAU * sweepSpeed;
+    last = now;
+    setSweep(a);
+    if (state.sweep === null) { pauseSweep(); return; }
     sweepRaf = requestAnimationFrame(step);
   };
-  state.sweep = 0;
-  renderAll();
   sweepRaf = requestAnimationFrame(step);
+}
+playBtn.addEventListener("click", () => (sweepPlaying ? pauseSweep() : playSweep()));
+
+// scrubbing pauses playback and sets the angle directly; the far end means fully laid down
+scrub.addEventListener("input", () => {
+  if (sweepPlaying) pauseSweep();
+  setSweep(parseFloat(scrub.value) * TAU);
 });
+
+for (const sp of [0.25, 0.5, 1, 2, 4]) {
+  const b = document.createElement("button");
+  b.textContent = sp + "×";
+  b.title = `sweep speed ${sp}×`;
+  if (sp === sweepSpeed) b.classList.add("on");
+  b.addEventListener("click", () => {
+    sweepSpeed = sp;
+    for (const o of speedSeg.children) o.classList.toggle("on", o === b);
+  });
+  speedSeg.appendChild(b);
+}
+syncSweepUI();
 
 // re-fit on window resize, and when the header/footer change height (e.g. MathLive loading)
 const relayout = () => { layoutCanvases(); renderAll(); };
