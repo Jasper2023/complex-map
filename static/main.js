@@ -847,8 +847,8 @@ function fmt(x) {
 const SNAP_PX = 8;     // axis snapping distance, px (hold ⌥ to disable)
 // a dragged line end snaps its angle to vertical/horizontal within ANGLE_SNAP_AXIS,
 // and to the 45° diagonals within the tighter ANGLE_SNAP_DIAG (hold ⌥ to disable)
-const ANGLE_SNAP_AXIS = 8 * Math.PI / 180;
-const ANGLE_SNAP_DIAG = 5 * Math.PI / 180;
+const ANGLE_SNAP_AXIS = 4 * Math.PI / 180;
+const ANGLE_SNAP_DIAG = 2.5 * Math.PI / 180;
 const HANDLE = 5;      // half-size of corner handle, px
 const HANDLE_HIT = 9;  // hit-test radius, px
 
