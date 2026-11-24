@@ -1382,13 +1382,16 @@ function convStructures(s) {
 }
 function latexToExpr(latex) {
   let s = latex;
+  // an empty subscript, e.g. from a log typed before log stopped adding one
+  s = s.replace(/_\{\s*(\\placeholder\{\s*\})?\s*\}/g, " ");
   s = s.replace(/\\left|\\right|\\mleft|\\mright|\\!|\\,|\\;|\\:|\\ /g, "");
   s = s.replace(/\\imaginaryI/g, "i").replace(/\\exponentialE/g, "e");
   s = s.replace(/\\differentialD/g, "d");
   s = s.replace(/\\cdot|\\times|\\ast/g, "*");
   s = s.replace(/\\div/g, "/");
   s = s.replace(/\\pi/g, " pi ");
-  s = s.replace(/\\(?:operatorname|mathrm|text)\{\s*([a-zA-Z]+)\s*\}/g, " $1 ");
+  // twice: MathLive nests them, e.g. \operatorname{\mathrm{Log}}
+  for (let k = 0; k < 2; k++) s = s.replace(/\\(?:operatorname|mathrm|text)\{\s*([a-zA-Z]+)\s*\}/g, " $1 ");
   s = s.replace(/\\(sinh|cosh|tanh|sin|cos|tan|exp|ln|log|arg|Re|Im)\b/g, " $1 ");
   s = convStructures(s);
   return s;
@@ -1417,7 +1420,15 @@ window.addEventListener("load", () => {
   if (customElements.get("math-field")) {
     // typing "conj" renders as an overbar
     try {
-      fnInput.inlineShortcuts = { ...fnInput.inlineShortcuts, conj: "\\overline{#?}" };
+      // MathLive's own "log" shortcut adds a subscript box (\log_{#?}); here log is plain,
+      // and Log/Arg type as upright names (the principal values)
+      fnInput.inlineShortcuts = {
+        ...fnInput.inlineShortcuts,
+        conj: "\\overline{#?}",
+        log: "\\log",
+        Log: "\\operatorname{Log}",
+        Arg: "\\operatorname{Arg}",
+      };
     } catch (e) { /* older MathLive without inlineShortcuts setter */ }
     // math-field upgraded after boot: re-read the value it now reports
     applyFunction();
