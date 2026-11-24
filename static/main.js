@@ -2,12 +2,22 @@
 
 /* ============ complex expression -> GLSL compiler ============ */
 
+// matched in any case
 const FUNCS = {
   sin: "csin", cos: "ccos", tan: "ctan",
   sinh: "csinh", cosh: "ccosh", tanh: "ctanh",
-  exp: "cexp", log: "clog", ln: "clog", sqrt: "csqrt",
-  conj: "cconj", abs: "cabs", arg: "carg", re: "cre", im: "cim",
+  exp: "cexp", ln: "clog", sqrt: "csqrt",
+  conj: "cconj", abs: "cabs", re: "cre", im: "cim",
 };
+// matched exactly: capitalised = the principal value (one point)
+const PRINCIPAL = { Log: "clog", Arg: "carg" };
+// lower case (any other casing) = every value, +2πk for all integers k; each use gets its
+// own branch index k, and the w-plane draws one copy per k (see branchSpan)
+const MULTI = { log: "clogk", arg: "cargk" };
+const MAX_MULTI = 3;
+// every name, longest first, so "sinh" wins over "sin" and "Log" over "log"
+const NAMES = [...Object.keys(PRINCIPAL), ...Object.keys(FUNCS), ...Object.keys(MULTI), "z", "i", "pi", "e"]
+  .sort((a, b) => b.length - a.length || (PRINCIPAL[b] ? 1 : 0) - (PRINCIPAL[a] ? 1 : 0));
 const CONSTS = {
   z: "z",
   i: "vec2(0.0,1.0)",
@@ -33,13 +43,17 @@ function tokenize(src) {
     if (/[a-zA-Z]/.test(c)) {
       let j = i;
       while (j < src.length && /[a-zA-Z]/.test(src[j])) j++;
-      const word = src.slice(i, j).toLowerCase();
+      const word = src.slice(i, j);
       i = j;
-      if (FUNCS[word] || CONSTS[word]) { toks.push({ t: "id", v: word }); continue; }
-      // split unknown runs like "iz" into single-letter constants: i*z
-      for (const ch of word) {
-        if (!CONSTS[ch]) throw new Error(`unknown name "${word}"`);
-        toks.push({ t: "id", v: ch });
+      // split runs into known names, longest first: "iz" -> i z, "Argz" -> Arg z
+      for (let p = 0; p < word.length;) {
+        const name = NAMES.find((n) => {
+          const seg = word.slice(p, p + n.length);
+          return PRINCIPAL[n] ? seg === n : seg.toLowerCase() === n;
+        });
+        if (!name) throw new Error(`unknown name "${word}"`);
+        toks.push({ t: "id", v: name });
+        p += name.length;
       }
       continue;
     }
@@ -54,11 +68,12 @@ function glf(x) {
   return /[.e]/.test(s) ? s : s + ".0";
 }
 
-// Parses tokens and returns a GLSL expression string in terms of `z`.
+// Parses tokens and returns { glsl, multi }: a GLSL expression in terms of `z` (and the
+// branch indices gK.x/y/z), and how many multi-valued functions it uses.
 function compileExpr(src) {
   const toks = tokenize(src);
   if (!toks.length) throw new Error("empty expression");
-  let pos = 0;
+  let pos = 0, multi = 0;
   const peek = () => toks[pos];
   const next = () => toks[pos++];
   const expect = (t) => {
@@ -120,15 +135,22 @@ function compileExpr(src) {
     if (p.t === "num") return `vec2(${glf(parseFloat(p.v))},0.0)`;
     if (p.t === "(") { const e = expr(); expect(")"); return e; }
     if (p.t === "id") {
-      if (FUNCS[p.v]) { expect("("); const e = expr(); expect(")"); return `${FUNCS[p.v]}(${e})`; }
-      return CONSTS[p.v];
+      const fn = PRINCIPAL[p.v] || FUNCS[p.v] || MULTI[p.v];
+      if (!fn) return CONSTS[p.v];
+      // f(x), or without parentheses f applies to the next power: "log z", "Arg z^2"
+      let e;
+      if (peek() && peek().t === "(") { next(); e = expr(); expect(")"); } else e = power();
+      if (!MULTI[p.v]) return `${fn}(${e})`;
+      if (multi >= MAX_MULTI)
+        throw new Error(`at most ${MAX_MULTI} log/arg — use Log/Arg for the principal value`);
+      return `${fn}(${e},gK.${"xyz"[multi++]})`;
     }
     throw new Error("unexpected token");
   }
 
-  const g = expr();
+  const glsl = expr();
   if (pos < toks.length) throw new Error("unexpected trailing input");
-  return g;
+  return { glsl, multi };
 }
 
 /* ============ WebGL: mesh of each layer pushed through f ============ */
@@ -151,6 +173,8 @@ vec2 csqrt(vec2 v){ float r=length(v); return vec2(sqrt(max(0.0,(r+v.x)*0.5)), s
 vec2 cconj(vec2 v){ return vec2(v.x, -v.y); }
 vec2 cabs(vec2 v){ return vec2(length(v), 0.0); }
 vec2 carg(vec2 v){ return vec2(atan(v.y, v.x), 0.0); }
+vec2 clogk(vec2 v, float k){ return clog(v) + vec2(0.0, 6.28318530718 * k); }
+vec2 cargk(vec2 v, float k){ return carg(v) + vec2(6.28318530718 * k, 0.0); }
 vec2 cre(vec2 v){ return vec2(v.x, 0.0); }
 vec2 cim(vec2 v){ return vec2(v.y, 0.0); }
 `;
@@ -172,12 +196,20 @@ uniform vec3 uView;   // w-plane view: center x, center y, vertical half-extent
 uniform float uAspect; // canvas width / height
 uniform int uShape;   // 0 = rect, 1 = circle (ellipse inscribed in uRect), 2 = semicircle
 uniform int uRot;     // semicircle: quarter turns counter-clockwise
+uniform int uKR;      // branch indices run -uKR..uKR, one instance per combination
 out vec2 vUV;
 out vec2 vZ;
 ${GLSL_LIB}
 ${PLACE_UV}
+// branch indices of this instance: gl_InstanceID read in base (2·uKR + 1)
+vec3 gK = vec3(0.0);
+void setBranch(){
+  int span = 2 * uKR + 1, id = gl_InstanceID;
+  gK = vec3(float(id % span - uKR), float(id / span % span - uKR), float(id / (span * span) % span - uKR));
+}
 vec2 f(vec2 z){ return ${fExpr}; }
 void main(){
+  setBranch();
   vec2 z;
   if (uShape == 1) {
     // polar mesh: aUV.x = radius fraction, aUV.y = angle fraction
@@ -264,9 +296,16 @@ uniform int uShape;
 uniform int uRot;
 uniform float uStep;  // boundary parameter per segment
 uniform float uHalfW; // half line width, clip units
+uniform int uKR;      // branch indices run -uKR..uKR, one instance per combination
 out vec2 vZ;
 ${GLSL_LIB}
 ${PLACE_UV}
+// branch indices of this instance: gl_InstanceID read in base (2·uKR + 1)
+vec3 gK = vec3(0.0);
+void setBranch(){
+  int span = 2 * uKR + 1, id = gl_InstanceID;
+  gK = vec3(float(id % span - uKR), float(id / span % span - uKR), float(id / (span * span) % span - uKR));
+}
 vec2 f(vec2 z){ return ${fExpr}; }
 vec2 boundary(float t){
   // segment from uRect.xy along the signed vector uRect.zw; open, so no wrap-around
@@ -295,6 +334,7 @@ bool bad(vec2 w){ return isnan(w.x) || isnan(w.y) || isinf(w.x) || isinf(w.y); }
 vec2 toClip(vec2 w){ return (clamp(w, vec2(-1e5), vec2(1e5)) - uView.xy) / uView.z; }
 const float JUMP = 0.5; // clip-space segment length treated as a discontinuity
 void main(){
+  setBranch();
   float t = aSeg.x + aSeg.y * uStep;
   vZ = boundary(t);
   vec2 wa = f(boundary(t - uStep)), wc = f(vZ), wb = f(boundary(t + uStep));
@@ -699,11 +739,11 @@ function linkProgram(vsSrc, fsSrc, attrib) {
 }
 
 function setFunction(src) {
-  const expr = compileExpr(src); // throws on parse error
-  const prog = linkProgram(vertexSrc(expr), FRAG_SRC, "aUV");
+  const { glsl, multi } = compileExpr(src); // throws on parse error
+  const prog = linkProgram(vertexSrc(glsl), FRAG_SRC, "aUV");
   let lprog;
   try {
-    lprog = linkProgram(lineVertexSrc(expr), LINE_FRAG_SRC, "aSeg");
+    lprog = linkProgram(lineVertexSrc(glsl), LINE_FRAG_SRC, "aSeg");
   } catch (e) {
     gl.deleteProgram(prog);
     throw e;
@@ -711,6 +751,8 @@ function setFunction(src) {
   if (state.program) gl.deleteProgram(state.program);
   if (state.lineProgram) gl.deleteProgram(state.lineProgram);
   state.program = prog;
+  state.multi = multi;
+  state.uKR = gl.getUniformLocation(prog, "uKR");
   state.uRect = gl.getUniformLocation(prog, "uRect");
   state.uView = gl.getUniformLocation(prog, "uView");
   state.uAspect = gl.getUniformLocation(prog, "uAspect");
@@ -727,11 +769,21 @@ function setFunction(src) {
   state.lu = {
     rect: u("uRect"), view: u("uView"), aspect: u("uAspect"), shape: u("uShape"), rot: u("uRot"),
     step: u("uStep"), halfW: u("uHalfW"), color: u("uColor"),
-    tint: u("uTint"), sweep: u("uSweep"),
+    tint: u("uTint"), sweep: u("uSweep"), kr: u("uKR"),
   };
 }
 
 /* ---- rendering ---- */
+// How many branches of the multi-valued functions (log, arg) to draw: k runs -K..K for each,
+// enough for copies 2πk apart (or πk, e.g. log(z)/2) to cover the w-plane view. Returns
+// [K, number of instances]; more functions -> fewer branches each, so the draw stays cheap.
+const BRANCH_CAP = [0, 64, 12, 5];
+function branchSpan(view, multi) {
+  if (!multi) return [0, 1];
+  const extent = Math.max(Math.abs(view.cx) + view.half * CW / CH, Math.abs(view.cy) + view.half);
+  const K = Math.min(BRANCH_CAP[multi], Math.ceil(extent / Math.PI) + 2);
+  return [K, (2 * K + 1) ** multi];
+}
 function renderRight() {
   gl.viewport(0, 0, rightCv.width, rightCv.height);
   gl.clearColor(0.05, 0.06, 0.07, 1);
@@ -740,6 +792,7 @@ function renderRight() {
     const v = state.rightView;
     const sweep = state.sweep ?? 10; // > 2π: everything visible
     const lu = state.lu;
+    const [kr, copies] = branchSpan(v, state.multi);
     const drawOutline = (rect, shape, rot, rgb, tint, sw) => {
       gl.useProgram(state.lineProgram);
       gl.bindVertexArray(vaoLine);
@@ -753,7 +806,8 @@ function renderRight() {
       gl.uniform3f(lu.color, rgb[0], rgb[1], rgb[2]);
       gl.uniform4f(lu.tint, ...(tint || [0, 0, 0, 0]));
       gl.uniform1f(lu.sweep, sw);
-      gl.drawArrays(gl.TRIANGLES, 0, LINE_SEGS * 6);
+      gl.uniform1i(lu.kr, kr);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, LINE_SEGS * 6, copies);
     };
     for (const layer of state.layers) {
       const r = layer.rect, it = layer.item;
@@ -771,6 +825,7 @@ function renderRight() {
       gl.uniform1i(state.uShape, shape);
       gl.uniform1i(state.uRot, layer.rot);
       gl.uniform1f(state.uSweep, sweep);
+      gl.uniform1i(state.uKR, kr);
       if (it.kind === "grid") {
         gl.uniform1i(state.uIsGrid, 1);
         gl.uniform3f(state.uFill, col.fill[0], col.fill[1], col.fill[2]);
@@ -781,7 +836,7 @@ function renderRight() {
         gl.uniform1i(state.uIsGrid, 0);
         gl.bindTexture(gl.TEXTURE_2D, it.tex);
       }
-      gl.drawElements(gl.TRIANGLES, idx.length, gl.UNSIGNED_SHORT, 0);
+      gl.drawElementsInstanced(gl.TRIANGLES, idx.length, gl.UNSIGNED_SHORT, 0, copies);
     }
     if (state.sweep !== null) {
       // image of the sweeping ray arg z = θ, long enough to cross the whole z-plane view
@@ -1333,7 +1388,7 @@ function latexToExpr(latex) {
   s = s.replace(/\\cdot|\\times|\\ast/g, "*");
   s = s.replace(/\\div/g, "/");
   s = s.replace(/\\pi/g, " pi ");
-  s = s.replace(/\\operatorname\{\s*([a-zA-Z]+)\s*\}/g, " $1 ");
+  s = s.replace(/\\(?:operatorname|mathrm|text)\{\s*([a-zA-Z]+)\s*\}/g, " $1 ");
   s = s.replace(/\\(sinh|cosh|tanh|sin|cos|tan|exp|ln|log|arg|Re|Im)\b/g, " $1 ");
   s = convStructures(s);
   return s;
