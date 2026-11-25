@@ -68,8 +68,9 @@ function glf(x) {
   return /[.e]/.test(s) ? s : s + ".0";
 }
 
-// Parses tokens and returns { glsl, multi }: a GLSL expression in terms of `z` (and the
-// branch indices gK.x/y/z), and how many multi-valued functions it uses.
+// Parses tokens into a tree and returns { glsl, multi, js }: a GLSL expression in terms of
+// `z` (and the branch indices gK.x/y/z), how many multi-valued functions it uses, and a JS
+// evaluator js(x, y) -> [re, im] (branch k = 0) for the z-plane vector fields.
 function compileExpr(src) {
   const toks = tokenize(src);
   if (!toks.length) throw new Error("empty expression");
@@ -85,7 +86,7 @@ function compileExpr(src) {
     let a = term();
     while (peek() && (peek().t === "+" || peek().t === "-")) {
       const op = next().t;
-      a = `(${a}${op}${term()})`;
+      a = { op, a, b: term() };
     }
     return a;
   }
@@ -95,17 +96,16 @@ function compileExpr(src) {
       const p = peek();
       if (p && (p.t === "*" || p.t === "/")) {
         next();
-        const b = unary();
-        a = p.t === "*" ? `cmul(${a},${b})` : `cdiv(${a},${b})`;
+        a = { op: p.t, a, b: unary() };
       } else if (p && (p.t === "num" || p.t === "id" || p.t === "(")) {
-        a = `cmul(${a},${unary()})`; // implicit multiplication
+        a = { op: "*", a, b: unary() }; // implicit multiplication
       } else break;
     }
     return a;
   }
   function unary() {
     const p = peek();
-    if (p && p.t === "-") { next(); return `(-${unary()})`; }
+    if (p && p.t === "-") { next(); return { op: "neg", a: unary() }; }
     if (p && p.t === "+") { next(); return unary(); }
     return power();
   }
@@ -113,44 +113,115 @@ function compileExpr(src) {
     const a = atom();
     if (peek() && peek().t === "^") {
       next();
-      const b = unary(); // right-associative
-      // small positive integer exponents: repeated multiplication (exact at 0, no branch cut)
-      const m = b.match(/^vec2\((\d+)\.0,0\.0\)$/);
-      if (m) {
-        const n = parseInt(m[1], 10);
-        if (n === 0) return "vec2(1.0,0.0)";
-        if (n <= 8) {
-          let out = a;
-          for (let k = 1; k < n; k++) out = `cmul(${out},${a})`;
-          return out;
-        }
-      }
-      return `cpow(${a},${b})`;
+      return { op: "^", a, b: unary() }; // right-associative
     }
     return a;
   }
   function atom() {
     const p = next();
     if (!p) throw new Error("unexpected end of expression");
-    if (p.t === "num") return `vec2(${glf(parseFloat(p.v))},0.0)`;
+    if (p.t === "num") return { op: "num", v: parseFloat(p.v) };
     if (p.t === "(") { const e = expr(); expect(")"); return e; }
     if (p.t === "id") {
       const fn = PRINCIPAL[p.v] || FUNCS[p.v] || MULTI[p.v];
-      if (!fn) return CONSTS[p.v];
+      if (!fn) return { op: "const", v: p.v };
       // f(x), or without parentheses f applies to the next power: "log z", "Arg z^2"
       let e;
       if (peek() && peek().t === "(") { next(); e = expr(); expect(")"); } else e = power();
-      if (!MULTI[p.v]) return `${fn}(${e})`;
+      if (!MULTI[p.v]) return { op: "call", fn, a: e };
       if (multi >= MAX_MULTI)
         throw new Error(`at most ${MAX_MULTI} log/arg — use Log/Arg for the principal value`);
-      return `${fn}(${e},gK.${"xyz"[multi++]})`;
+      return { op: "call", fn, a: e, k: multi++ };
     }
     throw new Error("unexpected token");
   }
 
-  const glsl = expr();
+  const tree = expr();
   if (pos < toks.length) throw new Error("unexpected trailing input");
-  return { glsl, multi };
+  return { glsl: toGLSL(tree), multi, js: toJS(tree) };
+}
+
+// small non-negative integer exponents: repeated multiplication (exact at 0, no branch cut)
+const smallPower = (b) => (b.op === "num" && Number.isInteger(b.v) && b.v <= 8 ? b.v : -1);
+
+function toGLSL(n) {
+  switch (n.op) {
+    case "num": return `vec2(${glf(n.v)},0.0)`;
+    case "const": return CONSTS[n.v];
+    case "neg": return `(-${toGLSL(n.a)})`;
+    case "+": case "-": return `(${toGLSL(n.a)}${n.op}${toGLSL(n.b)})`;
+    case "*": return `cmul(${toGLSL(n.a)},${toGLSL(n.b)})`;
+    case "/": return `cdiv(${toGLSL(n.a)},${toGLSL(n.b)})`;
+    case "^": {
+      const a = toGLSL(n.a), m = smallPower(n.b);
+      if (m === 0) return "vec2(1.0,0.0)";
+      if (m > 0) {
+        let out = a;
+        for (let k = 1; k < m; k++) out = `cmul(${out},${a})`;
+        return out;
+      }
+      return `cpow(${a},${toGLSL(n.b)})`;
+    }
+    case "call":
+      return n.k === undefined ? `${n.fn}(${toGLSL(n.a)})` : `${n.fn}(${toGLSL(n.a)},gK.${"xyz"[n.k]})`;
+  }
+  throw new Error("bad expression");
+}
+
+/* ---- the same functions in JS, complex numbers as [re, im] (mirrors GLSL_LIB) ---- */
+const C = {
+  mul: (a, b) => [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]],
+  div: (a, b) => { const d = b[0] * b[0] + b[1] * b[1]; return [(a[0] * b[0] + a[1] * b[1]) / d, (a[1] * b[0] - a[0] * b[1]) / d]; },
+  cexp: (v) => { const r = Math.exp(v[0]); return [r * Math.cos(v[1]), r * Math.sin(v[1])]; },
+  clog: (v) => [Math.log(Math.hypot(v[0], v[1])), Math.atan2(v[1], v[0])],
+  csin: (v) => [Math.sin(v[0]) * Math.cosh(v[1]), Math.cos(v[0]) * Math.sinh(v[1])],
+  ccos: (v) => [Math.cos(v[0]) * Math.cosh(v[1]), -Math.sin(v[0]) * Math.sinh(v[1])],
+  csinh: (v) => [Math.sinh(v[0]) * Math.cos(v[1]), Math.cosh(v[0]) * Math.sin(v[1])],
+  ccosh: (v) => [Math.cosh(v[0]) * Math.cos(v[1]), Math.sinh(v[0]) * Math.sin(v[1])],
+  csqrt: (v) => {
+    const r = Math.hypot(v[0], v[1]);
+    return [Math.sqrt(Math.max(0, (r + v[0]) / 2)), Math.sign(v[1] + 1e-30) * Math.sqrt(Math.max(0, (r - v[0]) / 2))];
+  },
+  cconj: (v) => [v[0], -v[1]],
+  cabs: (v) => [Math.hypot(v[0], v[1]), 0],
+  carg: (v) => [Math.atan2(v[1], v[0]), 0],
+  cre: (v) => [v[0], 0],
+  cim: (v) => [v[1], 0],
+};
+C.cpow = (a, b) => C.cexp(C.mul(b, C.clog(a)));
+C.ctan = (v) => C.div(C.csin(v), C.ccos(v));
+C.ctanh = (v) => C.div(C.csinh(v), C.ccosh(v));
+C.clogk = C.clog; // the vector fields are derivatives: the same on every branch
+C.cargk = C.carg;
+const JS_CONSTS = { i: [0, 1], pi: [Math.PI, 0], e: [Math.E, 0] };
+
+// a closure per node; the root evaluates f at z = x + iy
+function toJS(n) {
+  let f;
+  switch (n.op) {
+    case "num": { const c = [n.v, 0]; return () => c; }
+    case "const":
+      if (n.v === "z") return (z) => z;
+      { const c = JS_CONSTS[n.v]; return () => c; }
+    case "neg": { const a = toJS(n.a); return (z) => { const v = a(z); return [-v[0], -v[1]]; }; }
+    case "+": case "-": {
+      const a = toJS(n.a), b = toJS(n.b), s = n.op === "+" ? 1 : -1;
+      return (z) => { const u = a(z), v = b(z); return [u[0] + s * v[0], u[1] + s * v[1]]; };
+    }
+    case "*": f = C.mul; break;
+    case "/": f = C.div; break;
+    case "^": {
+      const a = toJS(n.a), m = smallPower(n.b);
+      if (m === 0) return () => [1, 0];
+      if (m > 0) return (z) => { const v = a(z); let out = v; for (let k = 1; k < m; k++) out = C.mul(out, v); return out; };
+      f = C.cpow;
+      break;
+    }
+    case "call": { const a = toJS(n.a), g = C[n.fn]; return (z) => g(a(z)); }
+    default: throw new Error("bad expression");
+  }
+  const a = toJS(n.a), b = toJS(n.b);
+  return (z) => f(a(z), b(z));
 }
 
 /* ============ WebGL: mesh of each layer pushed through f ============ */
@@ -426,6 +497,7 @@ const state = {
   layers: [],                               // {item, rect:{x,y,w,h}, filled} in draw order
   selected: null,                           // a layer, or null
   sweep: null,                              // sweep animation angle, or null when not sweeping
+  fields: { deriv: false, gradU: false, gradV: false }, // z-plane vector fields shown
   leftView: { cx: 0, cy: 0, half: 3 },
   rightView: { cx: 0, cy: 0, half: 4 },
   program: null,
@@ -739,7 +811,7 @@ function linkProgram(vsSrc, fsSrc, attrib) {
 }
 
 function setFunction(src) {
-  const { glsl, multi } = compileExpr(src); // throws on parse error
+  const { glsl, multi, js } = compileExpr(src); // throws on parse error
   const prog = linkProgram(vertexSrc(glsl), FRAG_SRC, "aUV");
   let lprog;
   try {
@@ -752,6 +824,7 @@ function setFunction(src) {
   if (state.lineProgram) gl.deleteProgram(state.lineProgram);
   state.program = prog;
   state.multi = multi;
+  state.evalF = js;
   state.uKR = gl.getUniformLocation(prog, "uKR");
   state.uRect = gl.getUniformLocation(prog, "uRect");
   state.uView = gl.getUniformLocation(prog, "uView");
@@ -997,6 +1070,7 @@ function renderLeft() {
       lctx.drawImage(layer.item.source, px, py, r.w * ppu, r.h * ppu);
     }
   }
+  drawFields();
   if (state.selected) {
     const r = state.selected.rect;
     const [px, py] = worldToPix(v, leftCv, r.x, r.y + r.h);
@@ -1055,6 +1129,108 @@ function drawGridWindow(layer, px, py, pw, ph) {
   lctx.restore();
 }
 
+/* ---- vector fields on the z-plane: f′(z), ∇u, ∇v (u = Re f, v = Im f) ---- */
+const FIELDS = {
+  deriv: { label: "f′", color: "#ffb547", title: "complex derivative f′(z), drawn as the vector (Re f′, Im f′)" },
+  gradU: { label: "∇u", color: "#ff6b8a", title: "gradient of u = Re f: (∂u/∂x, ∂u/∂y)" },
+  gradV: { label: "∇v", color: "#4fd1c5", title: "gradient of v = Im f: (∂v/∂x, ∂v/∂y)" },
+};
+const FIELD_PX = 34; // arrow spacing on screen, px
+
+// ∂f/∂x (dx = h) or ∂f/∂y (dy = h) by differences either side of z. Where one side crosses a
+// branch cut (log, arg, sqrt…) its difference jumps by ~2π/h, so the smaller side is kept.
+function partial(f, x, y, dx, dy, h) {
+  const a = f([x + dx, y + dy]), b = f([x, y]), c = f([x - dx, y - dy]);
+  const p = [(a[0] - b[0]) / h, (a[1] - b[1]) / h], m = [(b[0] - c[0]) / h, (b[1] - c[1]) / h];
+  const np = Math.hypot(p[0], p[1]), nm = Math.hypot(m[0], m[1]);
+  if (!(np < Infinity)) return nm < Infinity ? m : null;
+  if (!(nm < Infinity)) return p;
+  if (Math.max(np, nm) > 20 * Math.min(np, nm) + 1) return np < nm ? p : m;
+  return [(p[0] + m[0]) / 2, (p[1] + m[1]) / 2];
+}
+
+function drawFields() {
+  const on = Object.keys(FIELDS).filter((k) => state.fields[k]);
+  if (!on.length || !state.evalF) return;
+  const v = state.leftView, f = state.evalF;
+  const ppu = CH / (2 * v.half), step = FIELD_PX / ppu, h = step * 1e-4;
+  const x0 = v.cx - v.half * CW / CH, x1 = v.cx + v.half * CW / CH;
+  const y0 = v.cy - v.half, y1 = v.cy + v.half;
+  // samples sit at half-steps of a world-aligned lattice, so panning doesn't make them swim
+  const arrows = [];
+  for (let x = (Math.floor(x0 / step) + 0.5) * step; x < x1; x += step)
+    for (let y = (Math.floor(y0 / step) + 0.5) * step; y < y1; y += step) {
+      const fx = partial(f, x, y, h, 0, h), fy = partial(f, x, y, 0, h, h);
+      if (!fx || !fy) continue;
+      const [ux, vx] = fx, [uy, vy] = fy;
+      const vec = {
+        // Wirtinger ∂f/∂z = ½(f_x − i f_y): f′ wherever f is holomorphic
+        deriv: [(ux + vy) / 2, (vx - uy) / 2],
+        gradU: [ux, uy],
+        gradV: [vx, vy],
+      };
+      for (const k of on) {
+        const [a, b] = vec[k];
+        if (Number.isFinite(a) && Number.isFinite(b)) arrows.push({ k, x, y, a, b, m: Math.hypot(a, b) });
+      }
+    }
+  if (!arrows.length) return;
+  // one scale for every field (for holomorphic f all three have length |f′|): the 90th
+  // percentile magnitude gets a full-length arrow; longer ones are capped at that length
+  const mags = arrows.map((r) => r.m).sort((p, q) => p - q);
+  const ref = mags[Math.floor(0.9 * (mags.length - 1))] || mags[mags.length - 1] || 1;
+  const full = FIELD_PX * 0.8;
+  lctx.save();
+  lctx.lineCap = "round";
+  lctx.lineJoin = "round";
+  for (const pass of [0, 1]) { // dark halo first, so arrows read over photos and fills
+    for (const r of arrows) {
+      const [cx, cy] = worldToPix(v, leftCv, r.x, r.y);
+      const len = full * Math.min(1, r.m / ref);
+      lctx.strokeStyle = pass ? FIELDS[r.k].color : "rgba(0,0,0,0.55)";
+      lctx.fillStyle = lctx.strokeStyle;
+      lctx.lineWidth = pass ? 1.5 : 3.5;
+      if (len < 1.5) { // ~zero: a dot
+        lctx.beginPath(); lctx.arc(cx, cy, pass ? 1.3 : 2.3, 0, 2 * Math.PI); lctx.fill();
+        continue;
+      }
+      // centred on the sample point; screen y points down
+      const ux = r.a / r.m, uy = -r.b / r.m;
+      const tx = cx - ux * len / 2, ty = cy - uy * len / 2, hx = cx + ux * len / 2, hy = cy + uy * len / 2;
+      const hd = Math.min(6, len * 0.4);
+      lctx.beginPath();
+      lctx.moveTo(tx, ty); lctx.lineTo(hx, hy);
+      lctx.moveTo(hx - hd * (ux - 0.5 * uy), hy - hd * (uy + 0.5 * ux));
+      lctx.lineTo(hx, hy);
+      lctx.lineTo(hx - hd * (ux + 0.5 * uy), hy - hd * (uy - 0.5 * ux));
+      lctx.stroke();
+    }
+  }
+  // key, bottom left: which colour is which, and what a full-length arrow means
+  lctx.font = "12px sans-serif";
+  lctx.textBaseline = "middle";
+  let kx = 10;
+  const ky = CH - 14;
+  const items = [...on.map((k) => [FIELDS[k].label, FIELDS[k].color]), [`full arrow = ${fmt(+ref.toPrecision(3))}`, "#c9d1dc"]];
+  const w = items.reduce((t, [s]) => t + lctx.measureText(s).width + 14, 0) + full + 8;
+  lctx.fillStyle = "rgba(20,22,26,0.75)";
+  lctx.fillRect(4, ky - 11, w + 8, 22);
+  for (const [s, col] of items) {
+    if (col === "#c9d1dc") { // the sample arrow
+      lctx.strokeStyle = col; lctx.lineWidth = 1.5;
+      lctx.beginPath();
+      lctx.moveTo(kx, ky); lctx.lineTo(kx + full, ky);
+      lctx.moveTo(kx + full - 6, ky - 3); lctx.lineTo(kx + full, ky); lctx.lineTo(kx + full - 6, ky + 3);
+      lctx.stroke();
+      kx += full + 6;
+    }
+    lctx.fillStyle = col;
+    lctx.fillText(s, kx, ky);
+    kx += lctx.measureText(s).width + 14;
+  }
+  lctx.restore();
+}
+
 function renderAll() { renderLeft(); renderRight(); }
 
 /* ---- persistence (localStorage; survives reloads) ---- */
@@ -1086,6 +1262,7 @@ function saveState() {
     const photos = state.palette.filter((p) => p.kind === "photo");
     const data = {
       fn: currentLatex(),
+      fields: state.fields,
       leftView: state.leftView,
       rightView: state.rightView,
       photos: photos.map((p) => ({ url: p.dataURL || (p.dataURL = shrinkToDataURL(p.source)) })),
@@ -1407,7 +1584,7 @@ function applyFunction() {
     setFunction(src);
     fnInput.classList.remove("bad");
     errEl.textContent = "";
-    renderRight();
+    renderAll();
   } catch (e) {
     fnInput.classList.add("bad");
     errEl.textContent = String(e.message || e).split("\n")[0].slice(0, 120);
@@ -1564,6 +1741,24 @@ for (const [id, key] of [["hintLeft", "complexmap.hintL"], ["hintRight", "comple
   });
 }
 
+/* vector-field toggles (any combination) */
+const fieldSeg = document.getElementById("fieldSeg");
+function syncFieldUI() {
+  for (const b of fieldSeg.children) b.classList.toggle("on", !!state.fields[b.dataset.k]);
+}
+for (const [k, fd] of Object.entries(FIELDS)) {
+  const b = document.createElement("button");
+  b.dataset.k = k;
+  b.title = fd.title;
+  b.innerHTML = `<span class="sw" style="background:${fd.color}"></span>${fd.label}`;
+  b.addEventListener("click", () => {
+    state.fields[k] = !state.fields[k];
+    syncFieldUI();
+    renderLeft();
+  });
+  fieldSeg.appendChild(b);
+}
+
 /* ---- boot ---- */
 const shapeItems = {
   rect: addShapeItem("rect", 4, "rectangle"),
@@ -1576,6 +1771,7 @@ const saved = loadState();
 if (saved && Array.isArray(saved.layers)) {
   if (saved.leftView) Object.assign(state.leftView, saved.leftView);
   if (saved.rightView) Object.assign(state.rightView, saved.rightView);
+  if (saved.fields) for (const k in state.fields) state.fields[k] = !!saved.fields[k];
   if (saved.fn) {
     if (customElements.get("math-field")) fnInput.value = saved.fn;
     else fnInput.textContent = saved.fn; // MathLive reads content when it upgrades
@@ -1619,5 +1815,6 @@ if (saved && Array.isArray(saved.layers)) {
   addLayer(shapeItems.rect, 0, 0, 2);
   state.selected = null;
 }
+syncFieldUI();
 applyFunction();
 renderAll();

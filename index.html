@@ -58,6 +58,9 @@
   .seg button + button { border-left: 1px solid #3a4150; }
   .seg button:hover { color: #e6e6e6; }
   .seg button.on { background: #2f6fed; color: #fff; }
+  .fieldctl { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #aab3c0; }
+  #fieldSeg button { font-size: 13px; padding: 7px 10px; display: flex; align-items: center; gap: 6px; }
+  #fieldSeg .sw { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
   #scrub { width: 180px; accent-color: #2f6fed; }
   #scrubLabel {
     font-size: 13px; color: #aab3c0; min-width: 44px;
@@ -161,6 +164,7 @@
     <input type="range" id="scrub" min="0" max="1" step="0.001" value="1" title="sweep angle — drag to scrub">
     <span id="scrubLabel"></span>
   </div>
+  <div class="fieldctl"><span>vector field</span><div id="fieldSeg" class="seg"></div></div>
 </header>
 <main>
   <div id="palette">
@@ -180,8 +184,8 @@
   </div>
 </main>
 <footer>
-  Supports + − * / ^, parentheses, i, pi, e, and sin cos tan sinh cosh tanh exp ln sqrt conj abs re im, plus log and arg (every value, +2πk) and Log and Arg (principal value only). Implicit multiplication works (2iz, z sin(z)).
+  Supports + − * / ^, parentheses, i, pi, e, and sin cos tan sinh cosh tanh exp ln sqrt conj abs re im, plus log and arg (every value, +2πk) and Log and Arg (principal value only). Implicit multiplication works (2iz, z sin(z)). Vector fields draw on the z-plane: f′(z), and the gradients of u = Re f and v = Im f; arrow lengths share one scale, shown in the key.
 </footer>
-<script src="static/main.js?v=plain-log"></script>
+<script src="static/main.js?v=fields"></script>
 </body>
 </html>
