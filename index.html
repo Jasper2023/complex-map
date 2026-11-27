@@ -44,12 +44,10 @@
     color: #9ecbff; pointer-events: none;
   }
   .dropdown { position: relative; }
-  #presetBtn, #playBtn {
+  #presetBtn {
     background: #14161a; color: #e6e6e6; border: 1px solid #3a4150;
     border-radius: 6px; padding: 8px 10px; cursor: pointer; font-size: 13px;
   }
-  .sweepctl { display: flex; align-items: center; gap: 10px; }
-  #playBtn { min-width: 86px; }
   .seg { display: flex; border: 1px solid #3a4150; border-radius: 6px; overflow: hidden; }
   .seg button {
     background: #14161a; color: #aab3c0; border: none; padding: 7px 8px;
@@ -61,11 +59,6 @@
   .fieldctl { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #aab3c0; }
   #fieldSeg button { font-size: 13px; padding: 7px 10px; display: flex; align-items: center; gap: 6px; }
   #fieldSeg .sw { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
-  #scrub { width: 180px; accent-color: #2f6fed; }
-  #scrubLabel {
-    font-size: 13px; color: #aab3c0; min-width: 44px;
-    font-variant-numeric: tabular-nums;
-  }
   #presetMenu {
     position: absolute; top: calc(100% + 4px); left: 0; z-index: 20;
     background: #1d2026; border: 1px solid #3a4150; border-radius: 8px;
@@ -158,12 +151,6 @@
     <button id="presetBtn">presets ▾</button>
     <div id="presetMenu" hidden></div>
   </div>
-  <div class="sweepctl">
-    <button id="playBtn" title="sweep arg z from 0 to 2π, laying the z-plane down onto the w-plane">▶ sweep</button>
-    <div id="speedSeg" class="seg"></div>
-    <input type="range" id="scrub" min="0" max="1" step="0.001" value="1" title="sweep angle — drag to scrub">
-    <span id="scrubLabel"></span>
-  </div>
   <div class="fieldctl"><span>vector field</span><div id="fieldSeg" class="seg"></div></div>
 </header>
 <main>
@@ -175,7 +162,7 @@
   </div>
   <div class="pane">
     <canvas id="left" width="520" height="520"></canvas>
-    <div class="title" id="hintLeft"><span>z-plane — drag palette items on; drag to move (snaps to axes, ⌥ to free), corners &amp; line ends resize (⌘/Ctrl: about the centre; line ends snap to vertical/horizontal), F toggles fill, R rotates semicircles, ⌫ deletes</span><button class="hclose" title="dismiss">✕</button></div>
+    <div class="title" id="hintLeft"><span>z-plane — drag palette items on; drag to move (snaps to axes, ⌥ to free), corners &amp; line ends resize (⌘/Ctrl: about the centre; line ends snap to vertical/horizontal), arc ends set its length and its round handle the radius, F toggles fill, R turns arcs, ⌫ deletes</span><button class="hclose" title="dismiss">✕</button></div>
   </div>
   <div class="pane">
     <canvas id="right" width="520" height="520"></canvas>
@@ -186,6 +173,6 @@
 <footer>
   Supports + − * / ^, parentheses, i, pi, e, and sin cos tan sinh cosh tanh exp ln sqrt conj abs re im, plus log and arg (every value, +2πk) and Log and Arg (principal value only). Implicit multiplication works (2iz, z sin(z)). Vector fields draw on the z-plane: f′(z), and the gradients of u = Re f and v = Im f; arrow lengths share one scale, shown in the key.
 </footer>
-<script src="static/main.js?v=fields"></script>
+<script src="static/main.js?v=arcs"></script>
 </body>
 </html>

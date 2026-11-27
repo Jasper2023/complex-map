@@ -191,11 +191,12 @@ const C = {
 C.cpow = (a, b) => C.cexp(C.mul(b, C.clog(a)));
 C.ctan = (v) => C.div(C.csin(v), C.ccos(v));
 C.ctanh = (v) => C.div(C.csinh(v), C.ccosh(v));
-C.clogk = C.clog; // the vector fields are derivatives: the same on every branch
-C.cargk = C.carg;
+// branch k (the vector fields pass none: a derivative is the same on every branch)
+C.clogk = (v, k) => { const l = C.clog(v); return [l[0], l[1] + 2 * Math.PI * (k || 0)]; };
+C.cargk = (v, k) => [Math.atan2(v[1], v[0]) + 2 * Math.PI * (k || 0), 0];
 const JS_CONSTS = { i: [0, 1], pi: [Math.PI, 0], e: [Math.E, 0] };
 
-// a closure per node; the root evaluates f at z = x + iy
+// a closure per node; the root evaluates f at z = [x, y], on branches ks (default all 0)
 function toJS(n) {
   let f;
   switch (n.op) {
@@ -203,25 +204,28 @@ function toJS(n) {
     case "const":
       if (n.v === "z") return (z) => z;
       { const c = JS_CONSTS[n.v]; return () => c; }
-    case "neg": { const a = toJS(n.a); return (z) => { const v = a(z); return [-v[0], -v[1]]; }; }
+    case "neg": { const a = toJS(n.a); return (z, ks) => { const v = a(z, ks); return [-v[0], -v[1]]; }; }
     case "+": case "-": {
       const a = toJS(n.a), b = toJS(n.b), s = n.op === "+" ? 1 : -1;
-      return (z) => { const u = a(z), v = b(z); return [u[0] + s * v[0], u[1] + s * v[1]]; };
+      return (z, ks) => { const u = a(z, ks), v = b(z, ks); return [u[0] + s * v[0], u[1] + s * v[1]]; };
     }
     case "*": f = C.mul; break;
     case "/": f = C.div; break;
     case "^": {
       const a = toJS(n.a), m = smallPower(n.b);
       if (m === 0) return () => [1, 0];
-      if (m > 0) return (z) => { const v = a(z); let out = v; for (let k = 1; k < m; k++) out = C.mul(out, v); return out; };
+      if (m > 0) return (z, ks) => { const v = a(z, ks); let out = v; for (let k = 1; k < m; k++) out = C.mul(out, v); return out; };
       f = C.cpow;
       break;
     }
-    case "call": { const a = toJS(n.a), g = C[n.fn]; return (z) => g(a(z)); }
+    case "call": {
+      const a = toJS(n.a), g = C[n.fn], k = n.k;
+      return k === undefined ? (z, ks) => g(a(z, ks)) : (z, ks) => g(a(z, ks), ks ? ks[k] : 0);
+    }
     default: throw new Error("bad expression");
   }
   const a = toJS(n.a), b = toJS(n.b);
-  return (z) => f(a(z), b(z));
+  return (z, ks) => f(a(z, ks), b(z, ks));
 }
 
 /* ============ WebGL: mesh of each layer pushed through f ============ */
@@ -250,14 +254,6 @@ vec2 cre(vec2 v){ return vec2(v.x, 0.0); }
 vec2 cim(vec2 v){ return vec2(v.y, 0.0); }
 `;
 
-// unit-square coords of the unrotated shape -> z: rotate uRot quarter turns CCW within the
-// square, then stretch onto uRect (whose w/h the CPU already swapped for odd rotations)
-const PLACE_UV = `
-vec2 placeUV(vec2 uv){
-  for (int k = 0; k < 3; k++) { if (k >= uRot) break; uv = vec2(1.0 - uv.y, uv.x); }
-  return uRect.xy + uv * uRect.zw;
-}`;
-
 function vertexSrc(fExpr) {
   return `#version 300 es
 precision highp float;
@@ -265,13 +261,11 @@ in vec2 aUV;
 uniform vec4 uRect;   // layer rect in z-plane: x, y (bottom-left), w, h
 uniform vec3 uView;   // w-plane view: center x, center y, vertical half-extent
 uniform float uAspect; // canvas width / height
-uniform int uShape;   // 0 = rect, 1 = circle (ellipse inscribed in uRect), 2 = semicircle
-uniform int uRot;     // semicircle: quarter turns counter-clockwise
+uniform int uShape;   // 0 = rect, 1 = circle (ellipse inscribed in uRect)
 uniform int uKR;      // branch indices run -uKR..uKR, one instance per combination
 out vec2 vUV;
 out vec2 vZ;
 ${GLSL_LIB}
-${PLACE_UV}
 // branch indices of this instance: gl_InstanceID read in base (2·uKR + 1)
 vec3 gK = vec3(0.0);
 void setBranch(){
@@ -286,10 +280,6 @@ void main(){
     // polar mesh: aUV.x = radius fraction, aUV.y = angle fraction
     float a = aUV.y * 6.28318530718;
     z = uRect.xy + uRect.zw * 0.5 * (1.0 + aUV.x * vec2(cos(a), sin(a)));
-  } else if (uShape == 2) {
-    // half-polar mesh over the upper half-disk, then rotated into place
-    float a = aUV.y * 3.14159265359;
-    z = placeUV(vec2(0.5 + 0.5 * aUV.x * cos(a), aUV.x * sin(a)));
   } else {
     z = uRect.xy + aUV * uRect.zw;
   }
@@ -306,14 +296,6 @@ void main(){
 }`;
 }
 
-// sweep animation: only the part of the z-plane with arg z in [0, uSweep] is laid down
-const SWEEP_CLIP = `
-void sweepClip(vec2 z){
-  float a = atan(z.y, z.x);
-  if (a < 0.0) a += 6.28318530718;
-  if (a > uSweep) discard;
-}`;
-
 const FRAG_SRC = `#version 300 es
 precision highp float;
 in vec2 vUV;
@@ -324,9 +306,7 @@ uniform vec3 uFill;
 uniform vec3 uLine;
 uniform float uSpacing;
 uniform float uDpr;
-uniform float uSweep;
 out vec4 outColor;
-${SWEEP_CLIP}
 // coverage of the grid lines (one family per axis) at this fragment, as hairlines of
 // constant screen width: distance to the nearest line is measured in device pixels
 // via the screen-space gradient of z, so lines never thicken or blur under f
@@ -341,7 +321,6 @@ float hairlines(float sp){
   return max(cov.x, cov.y);
 }
 void main(){
-  sweepClip(vZ);
   if (uIsGrid == 1) {
     // world-aligned graph paper: hairlines every uSpacing
     outColor = vec4(mix(uFill, uLine, hairlines(uSpacing)), 1.0);
@@ -360,17 +339,16 @@ function lineVertexSrc(fExpr) {
   return `#version 300 es
 precision highp float;
 in vec3 aSeg;         // segment start t in [0,1), end flag (0/1), side (-1/+1)
-uniform vec4 uRect;
+uniform vec4 uRect;   // arcs: centre x, y, radius, start angle
+uniform float uSpan;  // arcs: angle swept, counter-clockwise
 uniform vec3 uView;
 uniform float uAspect;
-uniform int uShape;
-uniform int uRot;
+uniform int uShape;   // 0 = rect, 1 = circle, 2 = arc, 3 = line segment
 uniform float uStep;  // boundary parameter per segment
 uniform float uHalfW; // half line width, clip units
 uniform int uKR;      // branch indices run -uKR..uKR, one instance per combination
 out vec2 vZ;
 ${GLSL_LIB}
-${PLACE_UV}
 // branch indices of this instance: gl_InstanceID read in base (2·uKR + 1)
 vec3 gK = vec3(0.0);
 void setBranch(){
@@ -381,16 +359,11 @@ vec2 f(vec2 z){ return ${fExpr}; }
 vec2 boundary(float t){
   // segment from uRect.xy along the signed vector uRect.zw; open, so no wrap-around
   if (uShape == 3) return uRect.xy + clamp(t, 0.0, 1.0) * uRect.zw;
+  if (uShape == 2) { float a = uRect.w + clamp(t, 0.0, 1.0) * uSpan; return uRect.xy + uRect.z * vec2(cos(a), sin(a)); }
   t = fract(t);
   if (uShape == 1) {
     float a = t * 6.28318530718;
     return uRect.xy + uRect.zw * 0.5 * (1.0 + vec2(cos(a), sin(a)));
-  }
-  if (uShape == 2) {
-    // arc (right end -> left end), then the diameter back; split by arc length
-    const float PI = 3.14159265359, TA = PI / (PI + 2.0);
-    if (t < TA) { float a = t / TA * PI; return placeUV(vec2(0.5 + 0.5 * cos(a), sin(a))); }
-    return placeUV(vec2((t - TA) / (1.0 - TA), 0.0));
   }
   // rect, counter-clockwise from bottom-left
   float s = t * 4.0, side = floor(s), u = s - side;
@@ -440,13 +413,9 @@ const LINE_FRAG_SRC = `#version 300 es
 precision highp float;
 in vec2 vZ;
 uniform vec3 uColor;
-uniform vec4 uTint;   // rgb + alpha override (alpha 0 = use uColor)
-uniform float uSweep;
 out vec4 outColor;
-${SWEEP_CLIP}
 void main(){
-  sweepClip(vZ);
-  outColor = uTint.a > 0.0 ? uTint : vec4(uColor, 1.0);
+  outColor = vec4(uColor, 1.0);
 }`;
 
 /* ============ app state ============ */
@@ -496,7 +465,6 @@ const state = {
   palette: [],                              // {id, source, aspect, tex}
   layers: [],                               // {item, rect:{x,y,w,h}, filled} in draw order
   selected: null,                           // a layer, or null
-  sweep: null,                              // sweep animation angle, or null when not sweeping
   fields: { deriv: false, gradU: false, gradV: false }, // z-plane vector fields shown
   leftView: { cx: 0, cy: 0, half: 3 },
   rightView: { cx: 0, cy: 0, half: 4 },
@@ -625,7 +593,7 @@ function paletteDom(item, thumbCanvas, label, sectionEl) {
     item.syncToggle = sync;
     sync();
     div.appendChild(col);
-    if (item.shape !== "line") div.appendChild(tog);
+    if (!CURVES.has(item.shape)) div.appendChild(tog);
   }
   sectionEl.appendChild(div);
 }
@@ -678,14 +646,16 @@ const COLORS = [
   };
 });
 
-const SHAPE_ASPECT = { rect: 1, circle: 1, semicircle: 0.5, line: 0 }; // h / w, unrotated
-const SHAPE_ID = { rect: 0, circle: 1, semicircle: 2, line: 3 };     // uShape in the shaders
+const SHAPE_ASPECT = { rect: 1, circle: 1, arc: 1, line: 0, point: 0 }; // h / w
+const SHAPE_ID = { rect: 0, circle: 1, arc: 2, line: 3 };              // uShape in the shaders
+const CURVES = new Set(["line", "arc", "point"]); // never filled: no fill toggle
+const POINT_R = 4.5; // point dot radius, px
 
 function addShapeItem(shape, color, label) {
   const item = {
     id: nextId++,
     kind: "grid",
-    shape,                                  // "rect" | "circle" | "semicircle" | "line"
+    shape,                                  // "rect" | "circle" | "arc" | "line" | "point"
     color,                                  // palette toggles: how new layers land
     filled: true,
     aspect: SHAPE_ASPECT[shape],
@@ -720,11 +690,20 @@ function drawShapeThumb(c, item) {
   const outlinePath = (m) => {
     g.beginPath();
     if (item.shape === "circle") g.arc(S / 2, S / 2, S / 2 - m, 0, 2 * Math.PI);
-    else if (item.shape === "semicircle") {
-      g.arc(S / 2, S * 0.75 - m / 2, S / 2 - m, Math.PI, 2 * Math.PI);
-      g.closePath();
-    } else g.rect(m, m, S - 2 * m, S - 2 * m);
+    else g.rect(m, m, S - 2 * m, S - 2 * m);
   };
+  if (item.shape === "arc") {
+    g.strokeStyle = col.fillCss;
+    g.lineWidth = 3 * DPR;
+    g.lineCap = "round";
+    g.beginPath(); g.arc(S / 2, S * 0.62, S * 0.34, Math.PI, 2 * Math.PI); g.stroke();
+    return;
+  }
+  if (item.shape === "point") {
+    g.beginPath(); g.arc(S / 2, S / 2, 7 * DPR, 0, 2 * Math.PI);
+    g.fillStyle = col.fillCss; g.fill();
+    return;
+  }
   if (item.shape === "line") {
     g.strokeStyle = col.fillCss;
     g.lineWidth = 3 * DPR;
@@ -764,8 +743,12 @@ function drawShapeThumb(c, item) {
 function addLayer(item, cx, cy, width) {
   const w = width || state.leftView.half * 0.66;
   const h = w * item.aspect;
-  const layer = { item, rect: { x: cx - w / 2, y: cy - h / 2, w, h }, filled: true, color: 0, rot: 0 };
-  if (item.kind === "grid") { layer.filled = item.filled; layer.color = item.color; }
+  const layer = { item, rect: { x: cx - w / 2, y: cy - h / 2, w, h }, filled: true, color: 0 };
+  if (item.kind === "grid") { layer.filled = item.filled && !CURVES.has(item.shape); layer.color = item.color; }
+  if (item.shape === "point") layer.rect = { x: cx, y: cy, w: 0, h: 0 };
+  // arcs: centre, radius, start angle and angle swept (counter-clockwise); lands as the
+  // upper half of a circle centred where it was dropped
+  if (item.shape === "arc") layer.arc = { cx, cy, r: w / 2, a0: 0, span: Math.PI };
   state.layers.push(layer);
   state.selected = layer;
   renderAll();
@@ -830,8 +813,6 @@ function setFunction(src) {
   state.uView = gl.getUniformLocation(prog, "uView");
   state.uAspect = gl.getUniformLocation(prog, "uAspect");
   state.uShape = gl.getUniformLocation(prog, "uShape");
-  state.uRot = gl.getUniformLocation(prog, "uRot");
-  state.uSweep = gl.getUniformLocation(prog, "uSweep");
   state.uIsGrid = gl.getUniformLocation(prog, "uIsGrid");
   state.uFill = gl.getUniformLocation(prog, "uFill");
   state.uLine = gl.getUniformLocation(prog, "uLine");
@@ -840,9 +821,9 @@ function setFunction(src) {
   const u = (n) => gl.getUniformLocation(lprog, n);
   state.lineProgram = lprog;
   state.lu = {
-    rect: u("uRect"), view: u("uView"), aspect: u("uAspect"), shape: u("uShape"), rot: u("uRot"),
+    rect: u("uRect"), view: u("uView"), aspect: u("uAspect"), shape: u("uShape"), span: u("uSpan"),
     step: u("uStep"), halfW: u("uHalfW"), color: u("uColor"),
-    tint: u("uTint"), sweep: u("uSweep"), kr: u("uKR"),
+    kr: u("uKR"),
   };
 }
 
@@ -861,24 +842,22 @@ function renderRight() {
   gl.viewport(0, 0, rightCv.width, rightCv.height);
   gl.clearColor(0.05, 0.06, 0.07, 1);
   gl.clear(gl.COLOR_BUFFER_BIT);
+  const v = state.rightView;
+  const [kr, copies] = branchSpan(v, state.multi);
   if (state.program) {
-    const v = state.rightView;
-    const sweep = state.sweep ?? 10; // > 2π: everything visible
     const lu = state.lu;
-    const [kr, copies] = branchSpan(v, state.multi);
-    const drawOutline = (rect, shape, rot, rgb, tint, sw) => {
+    // rect: x, y, w, h (arcs: centre x, y, radius, start angle; span = angle swept)
+    const drawOutline = (rect, shape, rgb, span) => {
       gl.useProgram(state.lineProgram);
       gl.bindVertexArray(vaoLine);
       gl.uniform3f(lu.view, v.cx, v.cy, v.half);
       gl.uniform1f(lu.aspect, CW / CH);
       gl.uniform4f(lu.rect, rect.x, rect.y, rect.w, rect.h);
+      gl.uniform1f(lu.span, span || 0);
       gl.uniform1i(lu.shape, shape);
-      gl.uniform1i(lu.rot, rot);
       gl.uniform1f(lu.step, 1 / LINE_SEGS);
       gl.uniform1f(lu.halfW, LINE_HALF_PX * 2 / CH);
       gl.uniform3f(lu.color, rgb[0], rgb[1], rgb[2]);
-      gl.uniform4f(lu.tint, ...(tint || [0, 0, 0, 0]));
-      gl.uniform1f(lu.sweep, sw);
       gl.uniform1i(lu.kr, kr);
       gl.drawArraysInstanced(gl.TRIANGLES, 0, LINE_SEGS * 6, copies);
     };
@@ -886,8 +865,14 @@ function renderRight() {
       const r = layer.rect, it = layer.item;
       const shape = SHAPE_ID[it.shape] || 0;
       const col = COLORS[layer.color];
+      if (it.shape === "point") continue; // drawn on the overlay below
+      if (it.shape === "arc") {
+        const a = layer.arc;
+        drawOutline({ x: a.cx, y: a.cy, w: a.r, h: a.a0 }, shape, col.fill, a.span);
+        continue;
+      }
       if (!layer.filled || it.shape === "line") {
-        drawOutline(r, shape, layer.rot, col.fill, null, sweep);
+        drawOutline(r, shape, col.fill);
         continue;
       }
       gl.useProgram(state.program);
@@ -896,8 +881,6 @@ function renderRight() {
       gl.uniform1f(state.uAspect, CW / CH);
       gl.uniform4f(state.uRect, r.x, r.y, r.w, r.h);
       gl.uniform1i(state.uShape, shape);
-      gl.uniform1i(state.uRot, layer.rot);
-      gl.uniform1f(state.uSweep, sweep);
       gl.uniform1i(state.uKR, kr);
       if (it.kind === "grid") {
         gl.uniform1i(state.uIsGrid, 1);
@@ -911,17 +894,48 @@ function renderRight() {
       }
       gl.drawElementsInstanced(gl.TRIANGLES, idx.length, gl.UNSIGNED_SHORT, 0, copies);
     }
-    if (state.sweep !== null) {
-      // image of the sweeping ray arg z = θ, long enough to cross the whole z-plane view
-      const lv = state.leftView;
-      const R = Math.hypot(Math.abs(lv.cx) + lv.half * CW / CH, Math.abs(lv.cy) + lv.half);
-      const ray = { x: 0, y: 0, w: R * Math.cos(state.sweep), h: R * Math.sin(state.sweep) };
-      drawOutline(ray, SHAPE_ID.line, 0, [1, 1, 1], [1, 1, 1, 0.75], 10);
-    }
     gl.bindVertexArray(null);
   }
   drawAxes(octx, overlayCv, state.rightView, true);
+  drawPointImages(kr);
   scheduleSave();
+}
+
+// a point layer's dot, in either pane
+function drawDot(ctx, x, y, css, selected) {
+  ctx.beginPath();
+  ctx.arc(x, y, POINT_R, 0, 2 * Math.PI);
+  ctx.fillStyle = css;
+  ctx.fill();
+  ctx.lineWidth = 1.5;
+  ctx.strokeStyle = "rgba(0,0,0,0.7)";
+  ctx.stroke();
+  if (selected) {
+    ctx.beginPath();
+    ctx.arc(x, y, POINT_R + 4, 0, 2 * Math.PI);
+    ctx.strokeStyle = "rgba(120,170,255,0.9)";
+    ctx.stroke();
+  }
+}
+
+// w = f(z) for each point layer: one dot per branch (log/arg: every k in view)
+function drawPointImages(kr) {
+  const f = state.evalF;
+  if (!f) return;
+  const pts = state.layers.filter((l) => l.item.shape === "point");
+  if (!pts.length) return;
+  const n = state.multi || 0, span = 2 * kr + 1, total = span ** n;
+  for (const l of pts) {
+    const css = COLORS[l.color].fillCss;
+    for (let id = 0; id < total; id++) {
+      const ks = [0, 1, 2].map((j) => (Math.floor(id / span ** j) % span) - kr);
+      const w = f([l.rect.x, l.rect.y], ks);
+      if (!Number.isFinite(w[0]) || !Number.isFinite(w[1])) continue;
+      const [px, py] = worldToPix(state.rightView, rightCv, w[0], w[1]);
+      if (px < -10 || py < -10 || px > CW + 10 || py > CH + 10) continue;
+      drawDot(octx, px, py, css, false);
+    }
+  }
 }
 
 function worldToPix(view, cv, x, y) {
@@ -984,6 +998,9 @@ const HANDLE_HIT = 9;  // hit-test radius, px
 // (lines: just the two endpoints)
 function layerCornersPix(layer) {
   const r = layer.rect, v = state.leftView;
+  // arcs: start, end, then the radius handle at the middle of the arc
+  if (layer.item.shape === "arc") return arcHandles(layer.arc).map(([x, y]) => worldToPix(v, leftCv, x, y));
+  if (layer.item.shape === "point") return [];
   if (layer.item.shape === "line")
     return [worldToPix(v, leftCv, r.x, r.y), worldToPix(v, leftCv, r.x + r.w, r.y + r.h)];
   return [
@@ -1001,47 +1018,41 @@ function hitCorner(layer, px, py) {
   }
   return -1;
 }
+function arcHandles(a) {
+  const at = (t) => [a.cx + a.r * Math.cos(a.a0 + t * a.span), a.cy + a.r * Math.sin(a.a0 + t * a.span)];
+  return [at(0), at(1), at(0.5)];
+}
+// is angle t (radians) on the arc's sweep?
+function onSweep(a, t) {
+  const d = ((t - a.a0) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI);
+  return d <= a.span + 1e-9;
+}
 function layerAt(wx, wy) {
+  const tol = 6 * (2 * state.leftView.half) / CH;
   for (let i = state.layers.length - 1; i >= 0; i--) {
     const l = state.layers[i], r = l.rect;
-    if (l.item.shape === "line") {
+    if (l.item.shape === "point") {
+      if (Math.hypot(wx - r.x, wy - r.y) <= tol * 1.5) return l;
+    } else if (l.item.shape === "arc") {
+      const a = l.arc, d = Math.hypot(wx - a.cx, wy - a.cy);
+      if (Math.abs(d - a.r) <= tol && onSweep(a, Math.atan2(wy - a.cy, wx - a.cx))) return l;
+    } else if (l.item.shape === "line") {
       const len2 = r.w * r.w + r.h * r.h;
       const t = len2 ? Math.max(0, Math.min(1, ((wx - r.x) * r.w + (wy - r.y) * r.h) / len2)) : 0;
-      const tol = 6 * (2 * state.leftView.half) / CH;
       if (Math.hypot(wx - r.x - t * r.w, wy - r.y - t * r.h) <= tol) return l;
     } else if (l.item.shape === "circle") {
       const dx = (wx - r.x - r.w / 2) / (r.w / 2), dy = (wy - r.y - r.h / 2) / (r.h / 2);
       if (dx * dx + dy * dy <= 1) return l;
-    } else if (l.item.shape === "semicircle") {
-      // back to the unrotated unit square (inverse of placeUV's quarter turns)
-      let u = (wx - r.x) / r.w, v = (wy - r.y) / r.h;
-      for (let k = 0; k < l.rot; k++) [u, v] = [v, 1 - u];
-      if (v >= 0 && (2 * u - 1) ** 2 + v * v <= 1) return l;
     } else if (wx >= r.x && wx <= r.x + r.w && wy >= r.y && wy <= r.y + r.h) return l;
   }
   return null;
 }
 
-// unit-square coords of the unrotated shape -> world (mirrors the shaders' placeUV)
-function placeUV(layer, u, v) {
-  for (let k = 0; k < layer.rot; k++) [u, v] = [1 - v, u];
-  const r = layer.rect;
-  return [r.x + u * r.w, r.y + v * r.h];
-}
-
-// adds the layer's outline (rect, inscribed ellipse or semicircle) to the current path
+// adds the layer's outline (rect or inscribed ellipse) to the current path
 function shapePath(ctx, layer, px, py, pw, ph) {
   ctx.beginPath();
   if (layer.item.shape === "circle") ctx.ellipse(px + pw / 2, py + ph / 2, pw / 2, ph / 2, 0, 0, 2 * Math.PI);
-  else if (layer.item.shape === "semicircle") {
-    for (let i = 0; i <= 96; i++) {
-      const a = Math.PI * i / 96;
-      const [x, y] = placeUV(layer, 0.5 + 0.5 * Math.cos(a), Math.sin(a));
-      const [sx, sy] = worldToPix(state.leftView, leftCv, x, y);
-      i ? ctx.lineTo(sx, sy) : ctx.moveTo(sx, sy);
-    }
-    ctx.closePath();
-  } else ctx.rect(px, py, pw, ph);
+  else ctx.rect(px, py, pw, ph);
 }
 
 function renderLeft() {
@@ -1052,7 +1063,17 @@ function renderLeft() {
   for (const layer of state.layers) {
     const r = layer.rect;
     const [px, py] = worldToPix(v, leftCv, r.x, r.y + r.h);
-    if (layer.item.shape === "line") {
+    if (layer.item.shape === "point") {
+      const [qx, qy] = worldToPix(v, leftCv, r.x, r.y);
+      drawDot(lctx, qx, qy, COLORS[layer.color].fillCss, layer === state.selected);
+    } else if (layer.item.shape === "arc") {
+      const a = layer.arc, [ax, ay] = worldToPix(v, leftCv, a.cx, a.cy);
+      lctx.strokeStyle = COLORS[layer.color].fillCss;
+      lctx.lineWidth = LINE_HALF_PX * 2;
+      lctx.lineCap = "round";
+      // screen y points down: angles flip sign, so draw from -a0 clockwise
+      lctx.beginPath(); lctx.arc(ax, ay, a.r * ppu, -a.a0, -(a.a0 + a.span), true); lctx.stroke();
+    } else if (layer.item.shape === "line") {
       const [ax, ay] = worldToPix(v, leftCv, r.x, r.y);
       const [bx, by] = worldToPix(v, leftCv, r.x + r.w, r.y + r.h);
       lctx.strokeStyle = COLORS[layer.color].fillCss;
@@ -1072,31 +1093,33 @@ function renderLeft() {
   }
   drawFields();
   if (state.selected) {
-    const r = state.selected.rect;
+    const r = state.selected.rect, shape = state.selected.item.shape;
     const [px, py] = worldToPix(v, leftCv, r.x, r.y + r.h);
     lctx.strokeStyle = "rgba(120,170,255,0.9)";
     lctx.lineWidth = 1.5;
-    if (state.selected.item.shape !== "line") lctx.strokeRect(px, py, r.w * ppu, r.h * ppu);
+    if (shape === "arc") {
+      // the centre and the radii to both ends, faintly
+      const a = state.selected.arc, [ox, oy] = worldToPix(v, leftCv, a.cx, a.cy);
+      const [[sx, sy], [ex, ey]] = layerCornersPix(state.selected);
+      lctx.save();
+      lctx.setLineDash([3, 4]);
+      lctx.strokeStyle = "rgba(120,170,255,0.6)";
+      lctx.lineWidth = 1;
+      lctx.beginPath(); lctx.moveTo(sx, sy); lctx.lineTo(ox, oy); lctx.lineTo(ex, ey); lctx.stroke();
+      lctx.restore();
+      lctx.beginPath(); lctx.arc(ox, oy, 2.5, 0, 2 * Math.PI); lctx.fillStyle = "rgba(120,170,255,0.9)"; lctx.fill();
+    } else if (shape !== "line" && shape !== "point") lctx.strokeRect(px, py, r.w * ppu, r.h * ppu);
     lctx.fillStyle = "#fff";
     lctx.strokeStyle = "rgba(0,0,0,0.5)";
     lctx.lineWidth = 1;
-    for (const [cx, cy] of layerCornersPix(state.selected)) {
+    layerCornersPix(state.selected).forEach(([cx, cy], i) => {
       lctx.beginPath();
-      lctx.rect(cx - HANDLE, cy - HANDLE, HANDLE * 2, HANDLE * 2);
+      // an arc's radius handle is round; every other handle square
+      if (shape === "arc" && i === 2) lctx.arc(cx, cy, HANDLE, 0, 2 * Math.PI);
+      else lctx.rect(cx - HANDLE, cy - HANDLE, HANDLE * 2, HANDLE * 2);
       lctx.fill();
       lctx.stroke();
-    }
-  }
-  if (state.sweep !== null) {
-    // the sweeping ray arg z = θ from the origin
-    const [ox, oy] = worldToPix(v, leftCv, 0, 0);
-    const far = 4 * Math.max(CW, CH);
-    lctx.strokeStyle = "rgba(255,255,255,0.75)";
-    lctx.lineWidth = 1.5;
-    lctx.beginPath();
-    lctx.moveTo(ox, oy);
-    lctx.lineTo(ox + far * Math.cos(state.sweep), oy - far * Math.sin(state.sweep));
-    lctx.stroke();
+    });
   }
   scheduleSave();
 }
@@ -1269,7 +1292,7 @@ function saveState() {
       tiles: grids.map((g) => ({ shape: g.shape, color: g.color, filled: g.filled })),
       layers: state.layers.map((l) =>
         l.item.kind === "grid"
-          ? { kind: "shape", shape: l.item.shape, color: l.color, filled: l.filled, rot: l.rot, rect: l.rect }
+          ? { kind: "shape", shape: l.item.shape, color: l.color, filled: l.filled, rect: l.rect, arc: l.arc }
           : { kind: "photo", i: photos.indexOf(l.item), rect: l.rect }
       ),
     };
@@ -1310,7 +1333,12 @@ function snapCoord(c, enabled) {
 leftCv.addEventListener("pointerdown", (ev) => {
   const [wx, wy] = pixToWorld(state.leftView, leftCv, ev.offsetX, ev.offsetY);
   const corner = hitCorner(state.selected, ev.offsetX, ev.offsetY);
-  if (corner >= 0 && state.selected.item.shape === "line") {
+  if (corner >= 0 && state.selected.item.shape === "arc") {
+    // a0: the arc as it was when the drag began; t: the dragged end's unwrapped angle
+    const a = state.selected.arc;
+    drag = { mode: corner === 2 ? "radius" : "arcEnd", layer: state.selected, end: corner,
+             a0: { ...a }, t: corner === 0 ? a.a0 : a.a0 + a.span };
+  } else if (corner >= 0 && state.selected.item.shape === "line") {
     // r0: the line as it was when the drag began; every move is computed from it
     drag = { mode: "endpoint", layer: state.selected, end: corner, r0: { ...state.selected.rect } };
   } else if (corner >= 0) {
@@ -1320,13 +1348,14 @@ leftCv.addEventListener("pointerdown", (ev) => {
     const anchorY = corner & 2 ? r.y : r.y + r.h;
     drag = { mode: "resize", layer: state.selected, anchorX, anchorY, aspect: r.h / r.w,
              cx: r.x + r.w / 2, cy: r.y + r.h / 2,
-             lockAspect: state.selected.item.shape === "circle" || state.selected.item.shape === "semicircle" };
+             lockAspect: state.selected.item.shape === "circle" };
   } else {
     const layer = layerAt(wx, wy);
     if (layer) {
       state.selected = layer;
       // offset from pointer to rect origin, so snapping never accumulates drift
-      drag = { mode: "layer", layer, ox: layer.rect.x - wx, oy: layer.rect.y - wy };
+      const o = layer.arc ? { x: layer.arc.cx, y: layer.arc.cy } : layer.rect;
+      drag = { mode: "layer", layer, ox: o.x - wx, oy: o.y - wy };
       leftCv.style.cursor = "grabbing";
     } else {
       state.selected = null;
@@ -1341,8 +1370,44 @@ leftCv.addEventListener("pointermove", (ev) => {
     const c = hitCorner(state.selected, ev.offsetX, ev.offsetY);
     const [wx, wy] = pixToWorld(state.leftView, leftCv, ev.offsetX, ev.offsetY);
     leftCv.style.cursor = c >= 0
-      ? (state.selected.item.shape === "line" ? "move" : c === 0 || c === 3 ? "nesw-resize" : "nwse-resize")
+      ? (state.selected.item.shape === "line" || state.selected.item.shape === "arc" ? "move" : c === 0 || c === 3 ? "nesw-resize" : "nwse-resize")
       : (layerAt(wx, wy) ? "grab" : "default");
+    return;
+  }
+  if (drag.mode === "radius") {
+    // the radius handle: distance from the centre, nothing else
+    const [wx, wy] = pixToWorld(state.leftView, leftCv, ev.offsetX, ev.offsetY);
+    const a = drag.layer.arc;
+    a.r = Math.max(state.leftView.half * 0.01, Math.hypot(wx - a.cx, wy - a.cy));
+    renderAll();
+    return;
+  }
+  if (drag.mode === "arcEnd") {
+    // an end handle: its angle around the centre sets the arc's length; the other end stays
+    // put (⌘/Ctrl: both ends move, about the arc's middle). Angles snap to the axes and
+    // diagonals like line ends (⌥ to free).
+    const [wx, wy] = pixToWorld(state.leftView, leftCv, ev.offsetX, ev.offsetY);
+    const a = drag.layer.arc, a0 = drag.a0, TAU = 2 * Math.PI;
+    let ang = Math.atan2(wy - a.cy, wx - a.cx);
+    const k = Math.round(ang / (Math.PI / 4));
+    if (!ev.altKey && Math.abs(ang - k * Math.PI / 4) <= (k % 2 === 0 ? ANGLE_SNAP_AXIS : ANGLE_SNAP_DIAG))
+      ang = k * Math.PI / 4;
+    // unwrap next to the previous angle, so the end can travel all the way round
+    drag.t += Math.atan2(Math.sin(ang - drag.t), Math.cos(ang - drag.t));
+    const minSpan = 0.02;
+    if (ev.metaKey || ev.ctrlKey) {
+      const mid = a0.a0 + a0.span / 2;
+      a.span = Math.min(TAU, Math.max(minSpan, 2 * (drag.end === 1 ? drag.t - mid : mid - drag.t)));
+      a.a0 = mid - a.span / 2;
+    } else if (drag.end === 1) {
+      a.a0 = a0.a0;
+      a.span = Math.min(TAU, Math.max(minSpan, drag.t - a0.a0));
+    } else {
+      const fixed = a0.a0 + a0.span;
+      a.span = Math.min(TAU, Math.max(minSpan, fixed - drag.t));
+      a.a0 = fixed - a.span;
+    }
+    renderAll();
     return;
   }
   if (drag.mode === "endpoint") {
@@ -1411,6 +1476,14 @@ leftCv.addEventListener("pointermove", (ev) => {
   }
   if (drag.mode === "layer") {
     const [wx, wy] = pixToWorld(state.leftView, leftCv, ev.offsetX, ev.offsetY);
+    if (drag.layer.arc) {
+      // arcs move by their centre, which snaps to the axes
+      const a = drag.layer.arc, x = wx + drag.ox, y = wy + drag.oy;
+      a.cx = snapCoord(x, !ev.altKey) ?? x;
+      a.cy = snapCoord(y, !ev.altKey) ?? y;
+      renderAll();
+      return;
+    }
     const r = drag.layer.rect;
     const x = wx + drag.ox, y = wy + drag.oy;
     // edge + centroid snapping to the imaginary (x = 0) and real (y = 0) axes
@@ -1464,17 +1537,15 @@ window.addEventListener("keydown", (ev) => {
   if (document.activeElement === fnInput) return;
   if ((ev.key === "r" || ev.key === "R") && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
     const l = state.selected;
-    if (l && l.item.shape === "semicircle") {
-      const r = l.rect, cx = r.x + r.w / 2, cy = r.y + r.h / 2;
-      l.rot = (l.rot + 1) % 4;
-      [r.w, r.h] = [r.h, r.w];
-      r.x = cx - r.w / 2; r.y = cy - r.h / 2;
+    if (l && l.item.shape === "arc") {
+      // a quarter turn counter-clockwise about the centre
+      l.arc.a0 = (l.arc.a0 + Math.PI / 2) % (2 * Math.PI);
       renderAll();
     }
     return;
   }
   if ((ev.key === "f" || ev.key === "F") && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
-    if (state.selected && state.selected.item.kind === "grid" && state.selected.item.shape !== "line") {
+    if (state.selected && state.selected.item.kind === "grid" && !CURVES.has(state.selected.item.shape)) {
       state.selected.filled = !state.selected.filled;
       renderAll();
     }
@@ -1661,67 +1732,6 @@ document.getElementById("file").addEventListener("change", (ev) => {
   ev.target.value = "";
 });
 
-/* sweep animation: lay the z-plane down onto the w-plane by arg z, 0 -> 2π.
-   state.sweep is the current angle while sweeping or paused, null when fully laid down. */
-const SWEEP_MS = 4000; // one full turn at 1×
-const TAU = 2 * Math.PI;
-const playBtn = document.getElementById("playBtn");
-const scrub = document.getElementById("scrub");
-const scrubLabel = document.getElementById("scrubLabel");
-const speedSeg = document.getElementById("speedSeg");
-let sweepRaf = 0, sweepPlaying = false, sweepSpeed = 1;
-
-function syncSweepUI() {
-  const a = state.sweep ?? TAU;
-  scrub.value = String(a / TAU);
-  scrubLabel.textContent = (+(a / Math.PI).toFixed(2)) + "π";
-  playBtn.textContent = sweepPlaying ? "❚❚ pause" : "▶ sweep";
-}
-function setSweep(a) {
-  state.sweep = a >= TAU ? null : Math.max(0, a);
-  syncSweepUI();
-  renderAll();
-}
-function pauseSweep() {
-  sweepPlaying = false;
-  cancelAnimationFrame(sweepRaf);
-  syncSweepUI();
-}
-function playSweep() {
-  if (state.sweep === null) setSweep(0); // finished: start over
-  sweepPlaying = true;
-  syncSweepUI();
-  let last = performance.now();
-  const step = (now) => {
-    const a = state.sweep + (now - last) / SWEEP_MS * TAU * sweepSpeed;
-    last = now;
-    setSweep(a);
-    if (state.sweep === null) { pauseSweep(); return; }
-    sweepRaf = requestAnimationFrame(step);
-  };
-  sweepRaf = requestAnimationFrame(step);
-}
-playBtn.addEventListener("click", () => (sweepPlaying ? pauseSweep() : playSweep()));
-
-// scrubbing pauses playback and sets the angle directly; the far end means fully laid down
-scrub.addEventListener("input", () => {
-  if (sweepPlaying) pauseSweep();
-  setSweep(parseFloat(scrub.value) * TAU);
-});
-
-for (const sp of [0.25, 0.5, 1, 2, 4]) {
-  const b = document.createElement("button");
-  b.textContent = sp + "×";
-  b.title = `sweep speed ${sp}×`;
-  if (sp === sweepSpeed) b.classList.add("on");
-  b.addEventListener("click", () => {
-    sweepSpeed = sp;
-    for (const o of speedSeg.children) o.classList.toggle("on", o === b);
-  });
-  speedSeg.appendChild(b);
-}
-syncSweepUI();
-
 // re-fit on window resize, and when the header/footer change height (e.g. MathLive loading)
 const relayout = () => { layoutCanvases(); renderAll(); };
 window.addEventListener("resize", relayout);
@@ -1763,9 +1773,18 @@ for (const [k, fd] of Object.entries(FIELDS)) {
 const shapeItems = {
   rect: addShapeItem("rect", 4, "rectangle"),
   circle: addShapeItem("circle", 3, "circle"),
-  semicircle: addShapeItem("semicircle", 2, "semicircle"),
+  arc: addShapeItem("arc", 2, "arc"),
   line: addShapeItem("line", 1, "line"),
+  point: addShapeItem("point", 0, "point"),
 };
+shapeItems.semicircle = shapeItems.arc; // older saves
+
+// an older save's semicircle (rect + quarter turns) as the arc of its curved side
+function semicircleToArc(r, rot) {
+  let u = 0.5, v = 0; // middle of the diameter, unrotated
+  for (let k = 0; k < rot; k++) [u, v] = [1 - v, u];
+  return { cx: r.x + u * r.w, cy: r.y + v * r.h, r: (rot % 2 ? r.h : r.w) / 2, a0: rot * Math.PI / 2, span: Math.PI };
+}
 
 const saved = loadState();
 if (saved && Array.isArray(saved.layers)) {
@@ -1797,17 +1816,19 @@ if (saved && Array.isArray(saved.layers)) {
     for (const l of saved.layers) {
       if (!l.rect) continue;
       if (l.kind === "photo") {
-        if (photoItems[l.i]) state.layers.push({ item: photoItems[l.i], rect: l.rect, filled: true, color: 0, rot: 0 });
+        if (photoItems[l.i]) state.layers.push({ item: photoItems[l.i], rect: l.rect, filled: true, color: 0 });
         continue;
       }
       // "grid" = older saves: index into 5 rect tiles then 5 circle tiles, one per color
       const shape = l.kind === "grid" ? (l.i < 5 ? "rect" : "circle") : l.shape;
       const color = l.kind === "grid" ? l.i % 5 : l.color;
       if (!shapeItems[shape]) continue;
-      state.layers.push({
-        item: shapeItems[shape], rect: l.rect, filled: l.filled !== false,
-        color: COLORS[color] ? color : 0, rot: l.rot | 0,
-      });
+      const layer = {
+        item: shapeItems[shape], rect: l.rect, filled: l.filled !== false && !CURVES.has(shapeItems[shape].shape),
+        color: COLORS[color] ? color : 0,
+      };
+      if (layer.item.shape === "arc") layer.arc = l.arc || semicircleToArc(l.rect, l.rot | 0);
+      state.layers.push(layer);
     }
     renderAll();
   });
