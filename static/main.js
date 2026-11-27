@@ -261,7 +261,8 @@ in vec2 aUV;
 uniform vec4 uRect;   // layer rect in z-plane: x, y (bottom-left), w, h
 uniform vec3 uView;   // w-plane view: center x, center y, vertical half-extent
 uniform float uAspect; // canvas width / height
-uniform int uShape;   // 0 = rect, 1 = circle (ellipse inscribed in uRect)
+uniform int uShape;   // 0 = rect, 1 = circle (ellipse inscribed in uRect), 2 = filled arc
+uniform float uSpan;  // filled arcs: uRect = centre x, y, radius, start angle; uSpan = angle swept
 uniform int uKR;      // branch indices run -uKR..uKR, one instance per combination
 out vec2 vUV;
 out vec2 vZ;
@@ -280,6 +281,11 @@ void main(){
     // polar mesh: aUV.x = radius fraction, aUV.y = angle fraction
     float a = aUV.y * 6.28318530718;
     z = uRect.xy + uRect.zw * 0.5 * (1.0 + aUV.x * vec2(cos(a), sin(a)));
+  } else if (uShape == 2) {
+    // the region between the arc and its chord: aUV.y runs along both, aUV.x from chord to arc
+    float a0 = uRect.w, a1 = uRect.w + uSpan, a = mix(a0, a1, aUV.y);
+    vec2 chord = mix(vec2(cos(a0), sin(a0)), vec2(cos(a1), sin(a1)), aUV.y);
+    z = uRect.xy + uRect.z * mix(chord, vec2(cos(a), sin(a)), aUV.x);
   } else {
     z = uRect.xy + aUV * uRect.zw;
   }
@@ -647,7 +653,7 @@ const COLORS = [
 
 const SHAPE_ASPECT = { rect: 1, circle: 1, arc: 1, line: 0, point: 0 }; // h / w
 const SHAPE_ID = { rect: 0, circle: 1, arc: 2, line: 3 };              // uShape in the shaders
-const CURVES = new Set(["line", "arc", "point"]); // never filled: no fill toggle
+const CURVES = new Set(["line", "point"]); // never filled: no fill toggle (arcs fill as segments)
 const POINT_R = 4.5; // point dot radius, px
 
 function addShapeItem(shape, color, label) {
@@ -656,7 +662,7 @@ function addShapeItem(shape, color, label) {
     kind: "grid",
     shape,                                  // "rect" | "circle" | "arc" | "line" | "point"
     color,                                  // palette toggles: how new layers land
-    filled: true,
+    filled: shape !== "arc",                // an arc lands as a curve; filled = the segment
     aspect: SHAPE_ASPECT[shape],
   };
   state.palette.push(item);
@@ -689,9 +695,12 @@ function drawShapeThumb(c, item) {
   const outlinePath = (m) => {
     g.beginPath();
     if (item.shape === "circle") g.arc(S / 2, S / 2, S / 2 - m, 0, 2 * Math.PI);
-    else g.rect(m, m, S - 2 * m, S - 2 * m);
+    else if (item.shape === "arc") {
+      g.arc(S / 2, S * 0.75 - m / 2, S / 2 - m, Math.PI, 2 * Math.PI);
+      g.closePath();
+    } else g.rect(m, m, S - 2 * m, S - 2 * m);
   };
-  if (item.shape === "arc") {
+  if (item.shape === "arc" && !item.filled) {
     g.strokeStyle = col.fillCss;
     g.lineWidth = 3 * DPR;
     g.lineCap = "round";
@@ -812,6 +821,7 @@ function setFunction(src) {
   state.uView = gl.getUniformLocation(prog, "uView");
   state.uAspect = gl.getUniformLocation(prog, "uAspect");
   state.uShape = gl.getUniformLocation(prog, "uShape");
+  state.uSpan = gl.getUniformLocation(prog, "uSpan");
   state.uIsGrid = gl.getUniformLocation(prog, "uIsGrid");
   state.uFill = gl.getUniformLocation(prog, "uFill");
   state.uLine = gl.getUniformLocation(prog, "uLine");
@@ -865,7 +875,7 @@ function renderRight() {
       const shape = SHAPE_ID[it.shape] || 0;
       const col = COLORS[layer.color];
       if (it.shape === "point") continue; // drawn on the overlay below
-      if (it.shape === "arc") {
+      if (it.shape === "arc" && !layer.filled) {
         const a = layer.arc;
         drawOutline({ x: a.cx, y: a.cy, w: a.r, h: a.a0 }, shape, col.fill, a.span);
         continue;
@@ -878,7 +888,11 @@ function renderRight() {
       gl.bindVertexArray(vaoFill);
       gl.uniform3f(state.uView, v.cx, v.cy, v.half);
       gl.uniform1f(state.uAspect, CW / CH);
-      gl.uniform4f(state.uRect, r.x, r.y, r.w, r.h);
+      if (it.shape === "arc") {
+        const a = layer.arc;
+        gl.uniform4f(state.uRect, a.cx, a.cy, a.r, a.a0);
+        gl.uniform1f(state.uSpan, a.span);
+      } else gl.uniform4f(state.uRect, r.x, r.y, r.w, r.h);
       gl.uniform1i(state.uShape, shape);
       gl.uniform1i(state.uKR, kr);
       if (it.kind === "grid") {
@@ -1026,6 +1040,13 @@ function onSweep(a, t) {
   const d = ((t - a.a0) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI);
   return d <= a.span + 1e-9;
 }
+// is (x, y) on the arc's side of its chord? (a full circle has no chord: the whole disk)
+function inSegment(a, x, y) {
+  if (a.span >= 2 * Math.PI - 1e-6) return true;
+  const [[sx, sy], [ex, ey], [mx, my]] = arcHandles(a);
+  const side = (px, py) => (px - sx) * (ey - sy) - (py - sy) * (ex - sx);
+  return side(x, y) * side(mx, my) >= 0;
+}
 function layerAt(wx, wy) {
   const tol = 6 * (2 * state.leftView.half) / CH;
   for (let i = state.layers.length - 1; i >= 0; i--) {
@@ -1035,6 +1056,7 @@ function layerAt(wx, wy) {
     } else if (l.item.shape === "arc") {
       const a = l.arc, d = Math.hypot(wx - a.cx, wy - a.cy);
       if (Math.abs(d - a.r) <= tol && onSweep(a, Math.atan2(wy - a.cy, wx - a.cx))) return l;
+      if (l.filled && d <= a.r && inSegment(a, wx, wy)) return l;
     } else if (l.item.shape === "line") {
       const len2 = r.w * r.w + r.h * r.h;
       const t = len2 ? Math.max(0, Math.min(1, ((wx - r.x) * r.w + (wy - r.y) * r.h) / len2)) : 0;
@@ -1051,7 +1073,12 @@ function layerAt(wx, wy) {
 function shapePath(ctx, layer, px, py, pw, ph) {
   ctx.beginPath();
   if (layer.item.shape === "circle") ctx.ellipse(px + pw / 2, py + ph / 2, pw / 2, ph / 2, 0, 0, 2 * Math.PI);
-  else ctx.rect(px, py, pw, ph);
+  else if (layer.item.shape === "arc") {
+    // the segment: the arc, then its chord back (screen y points down, so angles flip)
+    const a = layer.arc, [ax, ay] = worldToPix(state.leftView, leftCv, a.cx, a.cy);
+    ctx.arc(ax, ay, a.r * CH / (2 * state.leftView.half), -a.a0, -(a.a0 + a.span), true);
+    ctx.closePath();
+  } else ctx.rect(px, py, pw, ph);
 }
 
 function renderLeft() {
@@ -1065,6 +1092,12 @@ function renderLeft() {
     if (layer.item.shape === "point") {
       const [qx, qy] = worldToPix(v, leftCv, r.x, r.y);
       drawDot(lctx, qx, qy, COLORS[layer.color].fillCss, layer === state.selected);
+    } else if (layer.item.shape === "arc" && layer.filled) {
+      // graph paper clipped to the segment; rect = the circle's bounding box
+      const a = layer.arc;
+      layer.rect = { x: a.cx - a.r, y: a.cy - a.r, w: 2 * a.r, h: 2 * a.r };
+      const [bx, by] = worldToPix(v, leftCv, a.cx - a.r, a.cy + a.r);
+      drawGridWindow(layer, bx, by, 2 * a.r * ppu, 2 * a.r * ppu);
     } else if (layer.item.shape === "arc") {
       const a = layer.arc, [ax, ay] = worldToPix(v, leftCv, a.cx, a.cy);
       lctx.strokeStyle = COLORS[layer.color].fillCss;
@@ -1283,6 +1316,7 @@ function saveState() {
     const grids = state.palette.filter((p) => p.kind === "grid");
     const photos = state.palette.filter((p) => p.kind === "photo");
     const data = {
+      v: 2,
       fn: currentLatex(),
       fields: state.fields,
       leftView: state.leftView,
@@ -1797,7 +1831,8 @@ if (saved && Array.isArray(saved.layers)) {
     const it = shapeItems[t.shape];
     if (!it) continue;
     if (COLORS[t.color]) it.color = t.color;
-    it.filled = t.filled !== false;
+    // the arc tile's fill only counts from saves made since it had a toggle (v 2)
+    if (it.shape !== "arc" || saved.v >= 2) it.filled = t.filled !== false;
     it.syncToggle();
   }
   Promise.all(
