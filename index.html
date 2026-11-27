@@ -139,7 +139,6 @@
   canvas.layer { position: absolute; left: 0; top: 0; pointer-events: none; background: transparent; }
   canvas { border-radius: 8px; background: #0d0f12; display: block; }
   #left { cursor: grab; }
-  footer { padding: 0 18px 14px; font-size: 12px; color: #8b93a1; }
 </style>
 </head>
 <body>
@@ -170,9 +169,6 @@
     <div class="title" id="hintRight"><span>w = f(z) — drag to pan, scroll to zoom</span><button class="hclose" title="dismiss">✕</button></div>
   </div>
 </main>
-<footer>
-  Supports + − * / ^, parentheses, i, pi, e, and sin cos tan sinh cosh tanh exp ln sqrt conj abs re im, plus log and arg (every value, +2πk) and Log and Arg (principal value only). Implicit multiplication works (2iz, z sin(z)). Vector fields draw on the z-plane: f′(z), and the gradients of u = Re f and v = Im f; arrow lengths share one scale, shown in the key.
-</footer>
-<script src="static/main.js?v=arcs"></script>
+<script src="static/main.js?v=nofooter"></script>
 </body>
 </html>

@@ -440,9 +440,8 @@ function layoutCanvases() {
   const gap = parseFloat(ms.columnGap) || 0;
   const vw = document.documentElement.clientWidth, vh = window.innerHeight;
   const headH = document.querySelector("header").offsetHeight;
-  const footH = document.querySelector("footer").offsetHeight;
   CW = Math.max(240, Math.floor((vw - padX - pal.offsetWidth - 2 * gap) / 2));
-  CH = Math.max(240, Math.floor(vh - headH - footH - padY));
+  CH = Math.max(240, Math.floor(vh - headH - padY));
   pal.style.height = CH + "px";
   for (const cv of [leftCv, rightCv, overlayCv]) {
     cv.width = Math.round(CW * DPR);
@@ -1732,11 +1731,10 @@ document.getElementById("file").addEventListener("change", (ev) => {
   ev.target.value = "";
 });
 
-// re-fit on window resize, and when the header/footer change height (e.g. MathLive loading)
+// re-fit on window resize, and when the header changes height (e.g. MathLive loading)
 const relayout = () => { layoutCanvases(); renderAll(); };
 window.addEventListener("resize", relayout);
 new ResizeObserver(relayout).observe(document.querySelector("header"));
-new ResizeObserver(relayout).observe(document.querySelector("footer"));
 
 /* dismissable pane instructions (dismissal remembered per pane) */
 for (const [id, key] of [["hintLeft", "complexmap.hintL"], ["hintRight", "complexmap.hintR"]]) {
